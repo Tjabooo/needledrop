@@ -18,7 +18,9 @@ let config = { spotifyClientId: '' };
 let library = [];
 let setup = store.get('nd.setup', null) || { players: [], packs: [], settings: { ...G.DEFAULT_SETTINGS }, device: 'browser' };
 setup.settings = { ...G.DEFAULT_SETTINGS, ...setup.settings };
+if (!setup.music) setup.music = 'spotify'; // spotify = full songs on this device · preview = 30 s clips on every screen
 let game = store.get('nd.game', null);
+if (game?.phase === 'over') game = null; // a finished game is history: nobody joining later should land in it
 let undoStack = store.get('nd.undo', []);
 let cache = store.get('nd.cache', {});
 let sp = null;
@@ -77,7 +79,7 @@ function makeSpotify() {
   if (DEMO) { sp = new DemoSpotify(); return; }
   const id = (store.get('nd.clientId', '') || config.spotifyClientId || '').trim();
   sp = id ? new Spotify(id, REDIRECT) : null;
-  if (sp) sp.onChange = () => { if (setup.device === 'browser') ui.playing = !sp.paused; render(); };
+  if (sp) sp.onChange = () => { if (setup.device === 'browser' && !usePreview()) ui.playing = !sp.paused; render(); };
 }
 
 function deviceId() {
@@ -100,23 +102,137 @@ async function refreshDevices() {
 
 const cleanQ = (s) => String(s).replace(/\s*[[(][^\])]*[\])]/g, ' ').replace(/["]/g, ' ').trim();
 
+// ---------- previews: 30-second clips on every screen ----------
+// The server looks the song up (Deezer, iTunes) and hands back an opaque id; phones only ever get that id.
+// The host broadcasts { id, playing, pos, at } (at = server clock) and every screen plays the clip in step.
+
+const audioEl = new Audio();
+audioEl.preload = 'auto';
+const preview = { id: '', playing: false, pos: 0, at: 0 }; // host: what every screen should be playing
+let lastAudio = null; // the state this screen follows (host: preview, guest: from the host)
+let clockOffset = 0; // server clock - this clock
+const serverNow = () => Date.now() + clockOffset;
+let soundOn = store.get('nd.sound', true); // this screen plays the previews
+let soundBlocked = false; // the browser refused to start sound without a tap
+const usePreview = () => role !== 'guest' && setup.music === 'preview';
+const roomMusic = () => (role === 'guest' ? remote?.music : setup.music) || 'spotify';
+
+async function syncClock() {
+  let best = null;
+  for (let i = 0; i < 3; i++) {
+    try {
+      const t0 = Date.now();
+      const { now } = await (await fetch('/api/time', { cache: 'no-store' })).json();
+      const t1 = Date.now();
+      if (!best || t1 - t0 < best.rtt) best = { rtt: t1 - t0, off: now - (t0 + t1) / 2 };
+    } catch { /* keep the last estimate */ }
+  }
+  if (best) clockOffset = best.off;
+}
+
+async function previewFor(song) {
+  const r = await fetch('/api/preview', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ a: song.a, t: song.t }) });
+  if (r.status === 404) return null;
+  const d = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
+  return d.id;
+}
+
+// Make this screen play what `st` says, in step with the server clock.
+function applyAudio(st = lastAudio) {
+  lastAudio = st;
+  if (!st || !st.id || !soundOn) { if (!audioEl.paused) audioEl.pause(); return; }
+  if (audioEl.dataset.id !== st.id) { audioEl.dataset.id = st.id; audioEl.src = '/api/preview/' + st.id; }
+  if (!st.playing) { if (!audioEl.paused) audioEl.pause(); return; }
+  const target = st.pos + Math.max(0, serverNow() - st.at) / 1000;
+  const dur = audioEl.duration;
+  if (Number.isFinite(dur) && target >= dur - 0.25) { if (!audioEl.paused) audioEl.pause(); return; }
+  if (audioEl.readyState >= 1 && Math.abs(audioEl.currentTime - target) > 0.6) { try { audioEl.currentTime = target; } catch { /* not seekable yet */ } }
+  if (audioEl.paused) {
+    audioEl.play().then(() => { if (soundBlocked) { soundBlocked = false; render(); } })
+      .catch((e) => { if (e.name === 'NotAllowedError' && !soundBlocked) { soundBlocked = true; render(); } });
+  }
+}
+audioEl.addEventListener('loadedmetadata', () => applyAudio());
+audioEl.addEventListener('ended', () => {
+  if (!usePreview() || !preview.playing) return;
+  Object.assign(preview, { playing: false, pos: 0, at: serverNow() });
+  ui.playing = false;
+  render();
+});
+let audioRetry = '';
+audioEl.addEventListener('error', () => {
+  // The server forgot the clip (restart): the host looks it up again (same id), phones try again a moment later.
+  const id = audioEl.dataset.id;
+  if (!id || audioRetry === id || id === 'unlock') return;
+  audioRetry = id;
+  const card = game?.turn?.card;
+  const again = () => { if (audioEl.dataset.id === id) { audioEl.dataset.id = ''; applyAudio(); } };
+  if (usePreview() && card?.pv === id) previewFor(card).then(again, () => {});
+  else setTimeout(again, 2500);
+});
+
+// Phones (iOS above all) only allow sound that a tap started: the first tap anywhere unlocks this screen.
+function unlockAudio() {
+  if (!soundOn) return;
+  if (audioEl.dataset.id && audioEl.dataset.id !== 'unlock') { applyAudio(); return; }
+  audioEl.dataset.id = 'unlock';
+  audioEl.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
+  audioEl.play().then(() => { audioEl.pause(); applyAudio(); }).catch(() => {});
+}
+document.addEventListener('pointerdown', () => { if (roomMusic() === 'preview' && audioEl.paused) unlockAudio(); }, { capture: true });
+
+function previewPlay(card, pos = 0) {
+  if (!card.pv) { toast(t('No preview for this song. Skip it.')); return false; }
+  Object.assign(preview, { id: card.pv, playing: true, pos, at: serverNow() });
+  ui.started = card.k;
+  ui.playing = true;
+  applyAudio(preview);
+  render();
+  return true;
+}
+
+function previewPause() {
+  if (!preview.playing) return;
+  Object.assign(preview, { playing: false, pos: preview.pos + Math.max(0, serverNow() - preview.at) / 1000, at: serverNow() });
+  ui.playing = false;
+  applyAudio(preview);
+}
+
+async function musicPause() {
+  if (usePreview()) { previewPause(); return; }
+  await sp.pause(deviceId());
+}
+
+// Spotify search/playlist song: check the artist isn't extreme metal and find the earliest release year.
+async function spotifyCheck(song) {
+  if (song.checked || !sp?.loggedIn) return song;
+  const c = { ...song, checked: true };
+  try {
+    if (setup.settings.exclude.includes('extreme') && c.artistId) {
+      const key = 'artist:' + c.artistId;
+      if (!cache[key]) { const a = await sp.artist(c.artistId); cache[key] = { genres: a?.genres || [] }; saveCache(); }
+      if (cache[key].genres.some((g) => EXTREME_RE.test(g))) return null;
+    }
+    const first = c.a.split(',')[0];
+    const tracks = await sp.searchTracks(`track:"${cleanQ(c.t)}" artist:"${cleanQ(first)}"`);
+    c.y = G.earliestYear(c, tracks);
+  } catch (e) { if (e.status === 401) throw e; }
+  return c;
+}
+
 // Turn a song (library line or search result) into something playable, or null.
 async function resolveSong(song) {
-  if (song.uri) {
-    if (song.checked) return song;
-    const c = { ...song, checked: true };
-    try {
-      if (setup.settings.exclude.includes('extreme') && c.artistId) {
-        const key = 'artist:' + c.artistId;
-        if (!cache[key]) { const a = await sp.artist(c.artistId); cache[key] = { genres: a?.genres || [] }; saveCache(); }
-        if (cache[key].genres.some((g) => EXTREME_RE.test(g))) return null;
-      }
-      const first = c.a.split(',')[0];
-      const tracks = await sp.searchTracks(`track:"${cleanQ(c.t)}" artist:"${cleanQ(first)}"`);
-      c.y = G.earliestYear(c, tracks);
-    } catch (e) { if (e.status === 401) throw e; }
-    return c;
+  if (usePreview()) {
+    const c = song.uri ? await spotifyCheck(song) : song;
+    if (!c) return null;
+    const miss = cache['pv:' + song.k];
+    if (miss && Date.now() - miss < 2 * 864e5) return null;
+    const id = await previewFor(c);
+    if (!id) { cache['pv:' + song.k] = Date.now(); saveCache(); return null; }
+    return { ...c, pv: id };
   }
+  if (song.uri) return spotifyCheck(song);
   if (cache[song.k]?.uri) return { ...song, ...cache[song.k] };
   if (cache[song.k]?.missing && Date.now() - cache[song.k].missing < 7 * 864e5) return null;
   let tracks = await sp.searchTracks(`track:"${cleanQ(song.t)}" artist:"${cleanQ(song.a)}"`);
@@ -142,7 +258,7 @@ async function drawFor(playerIndex) {
     if (card) return card;
     game.used.push(song.k);
   }
-  throw new Error(t('Spotify did not find the last songs it was asked for. Try again.'));
+  throw new Error(usePreview() ? t('No previews found for the last songs. Try again.') : t('Spotify did not find the last songs it was asked for. Try again.'));
 }
 
 function startPosition(card) {
@@ -153,6 +269,7 @@ function startPosition(card) {
 }
 
 async function playCard(card, pos = startPosition(card)) {
+  if (usePreview()) return previewPlay(card, 0); // clips are 30 s: always from their start
   const dev = deviceId();
   if (!dev) { toast(setup.device === 'browser' ? t('The browser player is still starting. Press play in a moment.') : t('Pick a Spotify device in setup.')); return false; }
   try {
@@ -167,12 +284,19 @@ async function playCard(card, pos = startPosition(card)) {
 async function togglePlay() {
   const card = game?.turn?.card;
   if (!card) return;
-  sp.activate();
+  sp?.activate();
   if (game.phase === 'sprint') {
     if (sprint.on) { stopSprint(); await stopMusic(); render(); } else runSprint();
     return;
   }
   if (game.phase === 'buzzed') return;
+  if (usePreview()) {
+    if (ui.playing) previewPause();
+    else if (ui.started === card.k && preview.id === card.pv && preview.pos < 29) previewPlay(card, preview.pos);
+    else previewPlay(card, 0);
+    render();
+    return;
+  }
   const dev = deviceId();
   try {
     if (ui.playing) { await sp.pause(dev); ui.playing = false; }
@@ -185,14 +309,16 @@ async function togglePlay() {
 async function replay() {
   const card = game?.turn?.card;
   if (!card) return;
-  sp.activate();
+  sp?.activate();
   if (game.phase === 'sprint') { runSprint(); return; }
   if (game.phase === 'buzzed') return;
+  if (usePreview()) { previewPlay(card, 0); return; }
   try { await sp.play(deviceId(), card.uri, 0); ui.started = card.k; ui.playing = true; } catch (e) { toast(explain(e)); }
   render();
 }
 
 async function stopMusic() {
+  if (usePreview()) { previewPause(); ui.playing = false; return; }
   if (sp?.loggedIn && ui.playing) { try { await sp.pause(deviceId()); } catch { /* ignore */ } }
   ui.playing = false;
 }
@@ -225,7 +351,7 @@ async function runSprint() {
     if (!live() || len == null) return; // after the last clip the song just plays on
     await wait(len * 1000);
     if (!live()) return;
-    try { await sp.pause(deviceId()); } catch { /* ignore */ }
+    try { await musicPause(); } catch { /* ignore */ }
     ui.playing = false;
     if (!live()) return;
     sprint.gap = true;
@@ -303,8 +429,8 @@ function undo() {
 }
 
 function preflight() {
-  if (!sp) { toast(t('Connect Spotify first (top of the page).')); return false; }
-  if (!sp.loggedIn) { toast('Log in to Spotify first.'); return false; }
+  if (!usePreview() && !sp) { toast(t('Connect Spotify first (top of the page).')); return false; }
+  if (!usePreview() && !sp.loggedIn) { toast(t('Log in to Spotify first.')); return false; }
   if (!setup.players.length) { toast(t('Add at least one player.')); return false; }
   if (setup.players.some((p) => !p.name.trim())) { toast(t('Every player needs a name.')); return false; }
   if (setup.settings.war && !G.generationTeams(setup.players)) { toast(t('Generation war needs a birth year for every player, and two generations at least 10 years apart.'), 7000); return false; }
@@ -323,7 +449,7 @@ async function startGame() {
     if (!setup.packs.some((p) => !p.off)) return;
   }
   if (!preflight()) return;
-  sp.activate();
+  sp?.activate();
   game = G.newGame(setup);
   undoStack = [];
   ui.view = 'game';
@@ -392,10 +518,20 @@ function act(fn) {
   render();
 }
 
+// Push your luck: another card on the same turn, straight away.
+async function doPush() {
+  if (!G.canPush(game)) return;
+  stopSprint();
+  act(() => G.pushLuck(game));
+  await beginTurn();
+}
+
 async function nextTurn() {
   stopSprint();
   act(() => G.nextTurn(game));
   if (game.phase === 'over') { await stopMusic(); render(); return; }
+  // Room games breathe between turns: the "last song" recap stays up and the next player starts their own song.
+  if (roomGame() && !G.allPlay(game)) { await stopMusic(); render(); return; }
   await beginTurn();
 }
 
@@ -596,15 +732,43 @@ function onHostEvent(ev) {
       const m = hostRoom.members[ev.pid];
       delete hostRoom.members[ev.pid];
       saveRoom();
-      setup.players = setup.players.filter((p) => p.remote !== ev.pid);
-      saveSetup();
-      if (m) toast(t('{name} left the room.', { name: m.name }));
+      dropRemotePlayer(ev.pid);
+      if (m) toast(t('{name} left the game.', { name: m.name }));
       break;
     }
     case 'presence': room.online = ev.online || []; break;
     case 'act': onRemoteAct(ev.pid, ev.act); return;
     default: return;
   }
+  render();
+}
+
+// Someone left (or was removed): out of the setup AND out of the running game, so nobody has to play their turns.
+function dropRemotePlayer(pid) {
+  setup.players = setup.players.filter((p) => p.remote !== pid);
+  saveSetup();
+  const gp = game?.players.find((x) => x.remote === pid);
+  if (!gp || game.phase === 'over') return;
+  const wasTurn = !G.allPlay(game) && G.activePlayer(game).id === gp.id;
+  snapshot();
+  if (!G.removePlayer(game, gp.id)) { undoStack.pop(); return; }
+  if (ui.challenger === gp.id) ui.challenger = null;
+  if (wasTurn) { stopSprint(); stopMusic(); }
+  saveGame();
+  autoReveal();
+}
+
+// End the game for good (finished or not): phones go back to the lobby, nothing to resume later.
+async function endGame() {
+  stopSprint();
+  await stopMusic();
+  Object.assign(preview, { id: '', playing: false, pos: 0 });
+  applyAudio(preview);
+  game = null;
+  undoStack = [];
+  ui.challenger = null;
+  ui.view = 'setup';
+  saveGame();
   render();
 }
 
@@ -640,6 +804,7 @@ function onRemoteAct(pid, m) {
     case 'reveal': if (active && game.phase === 'challenge' && !(roomGame() && G.pendingChallengers(game).length)) { ui.challenger = null; act(() => G.reveal(game)); } return;
     case 'named': if (active && game.phase === 'reveal') act(() => G.setNamed(game, !game.turn.named)); return;
     case 'next': if (active && game.phase === 'reveal') nextTurn(); return;
+    case 'push': if (active) doPush(); return;
     default:
   }
 }
@@ -680,9 +845,10 @@ function roomState() {
   const s = setup.settings;
   return {
     players: setup.players.map(({ id, name, color, remote: r }) => ({ id, name, color, remote: r || null })),
-    settings: { target: s.target, startTokens: s.startTokens, challenges: s.challenges, nameBonus: s.nameBonus, equalTurns: s.equalTurns, mode: s.mode, war: s.war },
+    settings: { target: s.target, startTokens: s.startTokens, challenges: s.challenges, nameBonus: s.nameBonus, equalTurns: s.equalTurns, mode: s.mode, war: s.war, pushLuck: s.pushLuck },
     packs: setup.packs.filter((p) => !p.off).map(({ songs, ...p }) => p),
     game: g, playing: !!ui.playing, busy: !!(ui.busy && game), lang, sprint: { on: sprint.on, gap: sprint.gap },
+    music: setup.music, audio: usePreview() && game && preview.id ? { ...preview } : null,
   };
 }
 
@@ -789,6 +955,7 @@ function onGuestEvent(ev) {
     case 'state': {
       const before = remote?.game;
       remote = ev.state || null;
+      applyAudio(remote?.music === 'preview' ? remote.audio : null);
       game = remote?.game || null;
       if (followLang(remote?.lang)) document.title = t(TITLE);
       ui.playing = !!remote?.playing;
@@ -805,6 +972,9 @@ function onGuestEvent(ev) {
       const songNow = game && G.allPlay(game) && (game.phase === 'guess' || game.phase === 'sprint');
       if (songNow && before && before.phase !== game.phase && (before.phase === 'draw' || before.phase === 'reveal')) navigator.vibrate?.(90);
       if (game?.phase !== 'guess') ui.lastGuess = null;
+      // A steal: the thief's phone and the robbed player's phone both feel it (after the card has turned over).
+      const res = game?.phase === 'reveal' && before?.phase !== 'reveal' ? game.turn?.result : null;
+      if (res?.stolen && me && (res.winner === me || G.activePlayer(game)?.id === me)) setTimeout(() => navigator.vibrate?.(res.winner === me ? [60, 40, 60, 40, 220] : [400]), 1250);
       break;
     }
     case 'kicked': endGuest(t('The host removed you from the room.')); return;
@@ -815,6 +985,7 @@ function onGuestEvent(ev) {
 }
 
 function endGuest(msg) {
+  applyAudio(null);
   link?.close();
   link = null;
   guestSeat = null;
@@ -865,12 +1036,18 @@ function render() {
   const kept = {};
   for (const el of $app.querySelectorAll('input[data-keep]')) kept[el.dataset.keep] = el.value;
   const focus = document.activeElement?.dataset?.keep;
-  $app.innerHTML = html + renderModal() + (ui.toast ? `<div class="toast" role="status">${esc(ui.toast)}</div>` : '') +
+  const soundNote = roomMusic() === 'preview' && soundOn && soundBlocked && (role === 'guest' || ui.view === 'game')
+    ? `<button class="soundnote" data-action="soundUnblock">🔊 ${t('Tap to hear the music on this screen')}</button>` : '';
+  $app.innerHTML = html + renderModal() + soundNote + (ui.toast ? `<div class="toast" role="status">${esc(ui.toast)}</div>` : '') +
     (busy ? `<div class="busy"><div class="busy-disc"></div><p>${esc(busy)}</p></div>` : '');
   for (const el of $app.querySelectorAll('input[data-keep]')) if (kept[el.dataset.keep] && !el.value) el.value = kept[el.dataset.keep];
   if (focus) $app.querySelector(`input[data-keep="${focus}"]`)?.focus();
-  const sel = $app.querySelector('.gap.selected, .card.new');
-  if (sel) sel.scrollIntoView({ block: 'nearest', inline: 'center', behavior: 'smooth' });
+  // Keep the picked gap / new card in view: scroll the timeline sideways only, never the page.
+  for (const sel of $app.querySelectorAll('.gap.selected, .card.new')) {
+    const tl = sel.closest('.timeline');
+    if (!tl || tl.scrollWidth <= tl.clientWidth) continue;
+    tl.scrollTo({ left: sel.offsetLeft - tl.offsetLeft - tl.clientWidth / 2 + sel.offsetWidth / 2, behavior: 'smooth' });
+  }
   syncRoom();
 }
 
@@ -893,7 +1070,7 @@ function roomPanel() {
   if (role !== 'host' || !hostRoom) {
     return `<section class="panel room">
       <h2>${t('Everyone on their own phone')}</h2>
-      <p>${t('Optional. Open a room and everyone joins from their phone with a code: they see the game and place their own cards. The music still plays from this device.')}</p>
+      <p>${t('Optional. Open a room and everyone joins from their phone with a code: they see the game and place their own cards.')} ${setup.music === 'preview' ? t('The music plays on their phones too.') : t('The music still plays from this device.')}</p>
       <div class="inline"><button class="btn ghost" data-action="openRoom">${t('Open a room')}</button></div>
     </section>`;
   }
@@ -919,7 +1096,7 @@ function renderJoin() {
     <header class="top">${logo()}${langSwitch()}</header>
     <section class="panel join-card">
       <h1>${t('Join a game')}</h1>
-      <p class="lead">${t('Play along on your own phone. The music plays on the host screen.')}</p>
+      <p class="lead">${t('Play along on your own phone or computer.')}</p>
       <label class="field">${t('Room code')}<input id="joinCode" value="${esc(ui.joinCode || '')}" maxlength="4" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="ABCD" class="code-in"></label>
       <label class="field">${t('Your name')}<input id="joinName" value="${esc(saved.name)}" maxlength="18" autocomplete="nickname"></label>
       <label class="field">${t('Born (optional)')}<input id="joinBorn" value="${esc(saved.born)}" inputmode="numeric" maxlength="4" placeholder="${t('e.g. 1990')}"><small class="hint">${t('Helps the host pick songs from your era.')}</small></label>
@@ -941,17 +1118,17 @@ function renderLobby() {
     ...(s.war ? [t('Generation war: teams by birth year')] : []),
     t('First to {n} cards wins', { n: s.target }),
     s.startTokens === 1 ? t('Everyone starts with 1 token') : t('Everyone starts with {n} tokens', { n: s.startTokens }),
-    ...((s.mode || 'classic') === 'classic' ? [s.challenges ? t('Challenges on') : t('Challenges off'), s.nameBonus ? t('Name it for a token: on') : t('Name it for a token: off')] : []),
+    ...((s.mode || 'classic') === 'classic' ? [s.challenges ? t('Challenges on') : t('Challenges off'), s.nameBonus ? t('Name it for a token: on') : t('Name it for a token: off'), ...(s.pushLuck ? [t('Push your luck: keep drawing on your turn, one miss loses them all')] : [])] : []),
   ];
   const owner = (id) => remote.players.find((p) => p.id === id);
   return `<div class="guest">
     <header class="gtop">${logo(true)}<span class="meta">${t('Room {code}', { code: esc(guestSeat.code) })}</span>
-      <div class="gmenu">${langSwitch()}<button class="btn ghost small" data-action="leave">${t('Leave')}</button></div></header>
+      <div class="gmenu">${soundChip()}${langSwitch()}<button class="btn ghost small" data-action="leave">${t('Leave')}</button></div></header>
     ${hostBanner()}
     <main class="lobby">
       <p class="eyebrow" style="--pc:${color}">${t("You're in")}</p>
       <h1 class="who" style="--pc:${color}">${esc(me?.name || guestSeat.name)}</h1>
-      <p class="lead">${t('Waiting for the host to start the game. Songs play from the host; you place your own cards here.')}</p>
+      <p class="lead">${remote.music === 'preview' ? t('Waiting for the host to start the game. The music plays on this screen too: turn the volume up.') : t('Waiting for the host to start the game. Songs play from the host; you place your own cards here.')}</p>
       <section class="panel">
         <h2>${t('Players')}</h2>
         <div class="roster">${remote.players.map((p) => `<span class="pchip ${p.remote === guestSeat.pid ? 'me' : ''}" style="--pc:${p.color}">${esc(p.name || t('Unnamed'))}${p.remote ? ' <i class="ph" title="' + t('on a phone') + '">📱</i>' : ''}</span>`).join('')}</div>
@@ -985,6 +1162,29 @@ const packName = (p) => G.packLabel(p, t, decade);
 function langSwitch() {
   const next = lang === 'sv' ? 'EN' : 'SV';
   return `<button class="btn ghost small lang" data-action="lang" title="${lang === 'sv' ? 'Switch to English' : 'Byt till svenska'}" aria-label="${t('Language')}: ${next}">${next}</button>`;
+}
+
+function musicPanel() {
+  const m = setup.music;
+  const opt = (id, label) => `<button class="mode ${m === id ? 'on' : ''}" role="radio" aria-checked="${m === id}" data-action="music" data-id="${id}">${t(label)}</button>`;
+  return `<section class="panel music">
+    <h2>${t('Music')}</h2>
+    <div class="modes two" role="radiogroup">${opt('spotify', 'Spotify on this screen')}${opt('preview', 'Clips on every screen')}</div>
+    <p class="hint">${m === 'preview'
+      ? t('30-second clips play on every phone and computer in the room at the same time, this one too. No Spotify needed: made for playing over Discord.')
+      : t('Full songs from Spotify Premium, on this device only. Playing over Discord? Pick clips on every screen instead of sharing your screen.')}</p>
+  </section>`;
+}
+
+// Clips mode: Spotify is only needed for Spotify search and playlist packs.
+function spotifyOptional() {
+  if (!sp) return '';
+  if (sp.loggedIn) {
+    return `<p class="hint sp-opt">${ui.me?.display_name ? t('Spotify: logged in as {name} (only used for search and playlist packs).', { name: `<b>${esc(ui.me.display_name)}</b>` }) : t('Spotify: logged in (only used for search and playlist packs).')}
+      <button class="btn ghost small" data-action="logout">${t('Log out')}</button></p>`;
+  }
+  return `<p class="hint sp-opt">${t('Spotify is optional here: log in only to add songs from Spotify search or your playlists.')}
+    <button class="btn ghost small" data-action="login">${t('Log in with Spotify')}</button></p>`;
 }
 
 function spotifyPanel() {
@@ -1064,11 +1264,12 @@ function renderSetup() {
 
   const inGame = game && game.phase !== 'over';
   return `<div class="setup">
-    <header class="top">${logo()}<p class="tag">${t('The song plays, you guess the year. One laptop, the whole table.')}</p>
+    <header class="top">${logo()}<p class="tag">${t('The song plays, you guess the year. One screen for the table, or everyone on their own.')}</p>
       <span class="top-right"><button class="btn ghost small" data-action="joinOpen" title="${t('Someone else is hosting? Join their game on this device.')}">${t('Join a game')}</button>${langSwitch()}</span></header>
     <div class="setup-grid">
       <div class="col">
-        ${spotifyPanel()}
+        ${musicPanel()}
+        ${setup.music === 'preview' ? spotifyOptional() : spotifyPanel()}
         ${roomPanel()}
         <section class="panel">
           <h2>${t('Players')}</h2>
@@ -1086,13 +1287,14 @@ function renderSetup() {
           <label class="field row switch-row"><span><b>${t('Starting tokens')}</b><small>${t('Coins everyone starts with. Spend 1 to skip a song or challenge, 3 to buy a card. Name artist + title to earn more (max 5).')}</small></span><input type="number" min="0" max="5" data-setting="startTokens" value="${s.startTokens}"></label>
           ${s.mode === 'classic' ? `${switchRow('equalTurns', 'Equal turns', 'When someone reaches the target, the players after them in the order still get their turn. Most cards wins (tie: most tokens).')}
           ${switchRow('challenges', 'Challenges', 'Others can spend a token to bet on a different spot and steal the card.')}
-          ${switchRow('nameBonus', 'Name it for a token', 'Say the artist and title out loud: +1 token if you get both, and another turn if the card is in the right spot too.')}` : ''}
+          ${switchRow('nameBonus', 'Name it for a token', 'Say the artist and title out loud: +1 token if you get both, and another turn if the card is in the right spot too.')}
+          ${switchRow('pushLuck', 'Push your luck', 'After a right card you choose: stop (this turn\'s cards are safe) or draw another one on the same turn. One wrong card and every card from that turn is gone. You win by stopping with enough cards.')}` : ''}
           ${switchRow('ownTaste', 'Everyone gets their own music', 'Songs for each player come from their own packs (plus "Everyone" packs).')}
           ${switchRow('noExtreme', 'Leave out extreme metal', 'Skips death, black and similar metal.', s.exclude.includes('extreme'))}
-          <label class="field row">${t('Songs start')} <select data-setting="startAt">
+          ${setup.music === 'preview' ? '' : `<label class="field row">${t('Songs start')} <select data-setting="startAt">
             <option value="start" ${s.startAt === 'start' ? 'selected' : ''}>${t('from the beginning')}</option>
             <option value="30" ${s.startAt === '30' ? 'selected' : ''}>${t('30 seconds in')}</option>
-            <option value="random" ${s.startAt === 'random' ? 'selected' : ''}>${t('somewhere in the middle')}</option></select></label>
+            <option value="random" ${s.startAt === 'random' ? 'selected' : ''}>${t('somewhere in the middle')}</option></select></label>`}
         </section>
       </div>
       <div class="col">
@@ -1112,7 +1314,7 @@ function renderSetup() {
           </div>
         </section>
         <div class="start">
-          ${inGame ? `<button class="btn big" data-action="resume">${t('Back to the game')}</button><button class="btn ghost" data-action="start">${t('New game')}</button>` : `<button class="btn big" data-action="start">${t('Start the game')}</button>`}
+          ${inGame ? `<button class="btn big" data-action="resume">${t('Back to the game')}</button><button class="btn ghost" data-action="start">${t('New game')}</button><button class="btn ghost danger" data-action="endGame">${t('End game')}</button>` : `<button class="btn big" data-action="start">${t('Start the game')}</button>`}
           <button class="btn ghost small" data-action="share">${t('Copy setup link')}</button>
         </div>
       </div>
@@ -1149,13 +1351,27 @@ function scoreboard() {
   const all = G.allPlay(game);
   const hot = (p, i) => game.phase !== 'over' && (all ? game.turn?.buzz === p.id : i === game.current);
   const team = (p) => game.teams?.find((tm) => tm.id === p.team);
-  return teamsBar() + game.players.map((p, i) => `
+  const r = game.phase === 'reveal' ? game.turn?.result : null;
+  const key = r && revealKey();
+  const won = r ? (r.winners || (r.winner ? [r.winner] : [])) : [];
+  const badge = (p) => {
+    if (!r) return '';
+    if (won.includes(p.id)) return `<span class="sbadge up" style="${at(key, r.bought ? 0 : 1300)}">+1</span>`;
+    if (r.lost?.length && p.id === G.activePlayer(game).id) return `<span class="sbadge down" style="${at(key, 1300)}">−${r.lost.length}</span>`;
+    return '';
+  };
+  return teamsBar() + game.players.map((p, i) => {
+    const risk = G.atRisk(game, p);
+    const n = p.timeline.length - risk;
+    return `
     <div class="score ${hot(p, i) ? 'active' : ''} ${p.id === me ? 'me' : ''} ${all && game.turn?.out?.includes(p.id) ? 'out' : ''}" style="--pc:${p.color}">
       <span class="sname">${team(p) ? `<i class="tdot" style="--tc:${team(p).color}"></i>` : ''}${esc(p.name)}${p.id === me ? ` <small class="you">${t('you')}</small>` : ''}</span>
-      <span class="snum"><b>${p.timeline.length}</b>/${game.settings.target}</span>
+      <span class="snum"><b>${n}</b>${risk ? `<i class="srisk" title="${t('at risk this turn')}">+${risk}</i>` : ''}/${game.settings.target}</span>
       ${coins(p.tokens, game.settings.maxTokens)}
-      <span class="bar"><span style="width:${Math.min(100, (p.timeline.length / game.settings.target) * 100)}%"></span></span>
-    </div>`).join('');
+      <span class="bar"><span style="width:${Math.min(100, (n / game.settings.target) * 100)}%"></span></span>
+      ${badge(p)}
+    </div>`;
+  }).join('');
 }
 
 // Generation war: a team is named after its birth years.
@@ -1179,8 +1395,60 @@ const MODE_HINT = {
   sprint: 'The song plays in growing clips (2, 4, 7, 12, 20 s). Buzz in and place it on your timeline: faster = more tokens, a wrong spot locks you out for that song.',
 };
 
+// Animations survive re-renders (the page is redrawn on every change): each effect remembers when this screen first
+// showed it, and a redrawn element gets a negative delay so it carries on instead of starting over.
+const fxSeen = new Map();
+function since(key) {
+  if (!fxSeen.has(key)) {
+    fxSeen.set(key, Date.now());
+    if (fxSeen.size > 80) fxSeen.delete(fxSeen.keys().next().value);
+  }
+  return Date.now() - fxSeen.get(key);
+}
+const at = (key, ms) => `animation-delay:${Math.round(ms - since(key))}ms`;
+
+// The reveal takes a breath: the card turns over first, the verdict lands after, then the buttons.
+const REVEAL_HOLD = 1500;
+const revealKey = () => (game?.turn?.card ? `rv:${game.songNo || 0}:${game.current}:${game.turn.card.k}` : '');
+const revealSettled = () => game?.phase !== 'reveal' || !!game.turn?.result?.bought || since(revealKey()) >= REVEAL_HOLD;
+
+function bigCard(c, key, stamp = '') {
+  return `<div class="big-card" style="--cc:${yearColor(c.y)}">
+    <span class="cyear">${c.y}</span>
+    <span class="ctitle">${esc(c.t)}</span>
+    <span class="cartist">${esc(c.a)}</span>
+    ${stamp}
+    ${key ? `<span class="cover" style="${at(key, 850)}" aria-hidden="true"><span style="${at(key, 0)}">?</span></span>` : ''}
+  </div>`;
+}
+
+// "Last song" line on the screen between turns: what happened, so nobody has to have caught the reveal.
+function recapHtml(compact = false) {
+  const r = game.recap;
+  if (!r) return '';
+  const pl = (id) => game.players.find((x) => x.id === id);
+  const nm = (x) => (x ? `<b style="color:${x.color}">${esc(x.name)}</b>` : '?');
+  const p = pl(r.player);
+  const w = r.winners.map(pl).filter(Boolean);
+  let what;
+  if (!r.player) what = w.length ? tr('{names} got it', { names: w.map(nm).join(' & ') }) : tr('Nobody got it');
+  else if (r.stolen) what = tr('{thief} stole it from {name}', { thief: nm(w[0]), name: nm(p) });
+  else if (r.bought) what = tr('{name} bought it', { name: nm(p) });
+  else if (r.correct && r.kept > 1) what = tr('{name} stopped and kept {n} cards', { name: nm(p), n: r.kept });
+  else if (r.correct) what = tr('{name} got it right', { name: nm(p) });
+  else if (r.lost) what = tr('{name} missed it and lost {n} cards', { name: nm(p), n: r.lost });
+  else what = tr('{name} missed it', { name: nm(p) });
+  if (compact) {
+    return `<p class="recap-line"><span class="rc-label">${tr('Last song')}</span> <b style="color:${yearColor(r.card.y)}">${r.card.y}</b> ${esc(r.card.t)} · ${what}</p>`;
+  }
+  return `<div class="recap"><span class="rc-label">${tr('Last song')}</span>
+    <span class="rc-year" style="--cc:${yearColor(r.card.y)}">${r.card.y}</span>
+    <span class="rc-song"><b>${esc(r.card.t)}</b> <span>${esc(r.card.a)}</span></span>
+    <span class="rc-what">${what}</span></div>`;
+}
+
 function cardHtml(c, cls = '') {
-  return `<div class="card ${cls}" style="--cc:${yearColor(c.y)}">
+  return `<div class="card ${cls.trim()}" style="--cc:${yearColor(c.y)}">
     <span class="cyear">${c.y}</span>
     <span class="cartist">${esc(c.a)}</span>
     <span class="ctitle">${esc(c.t)}</span>
@@ -1193,6 +1461,7 @@ function timelineHtml(p, mode) {
   const parts = [];
   const tl = p.timeline;
   const res = t?.result;
+  const risk = G.atRisk(game, p) ? new Set(game.run.cards) : null;
   for (let i = 0; i <= tl.length; i++) {
     if (mode === 'place' || mode === 'challenge') {
       const mine = t.slot === i;
@@ -1207,7 +1476,7 @@ function timelineHtml(p, mode) {
       </button>`);
     } else if (mode === 'watch') {
       parts.push(t?.slot === i ? `<div class="gap selected"><span class="mystery" style="--pc:${p.color}">?</span></div>` : '<div class="gap static"></div>');
-    } else if (mode === 'reveal' && res && !res.correct && t.slot === i && !t.bought) {
+    } else if (mode === 'reveal' && res && !res.correct && t.slot === i && !t.bought && p.id === G.activePlayer(game).id && !G.allPlay(game)) {
       parts.push(`<div class="gap ghost-wrong"><span class="mystery wrong">✕</span></div>`);
     } else {
       parts.push('<div class="gap static"></div>');
@@ -1215,10 +1484,10 @@ function timelineHtml(p, mode) {
     if (i < tl.length) {
       const c = tl[i];
       const isNew = mode === 'reveal' && t?.card?.k === c.k;
-      parts.push(cardHtml(c, isNew ? 'new' : ''));
+      parts.push(cardHtml(c, `${isNew ? 'new' : ''} ${risk?.has(c.k) ? 'risk' : ''}`));
     }
   }
-  return `<div class="timeline">${parts.join('')}</div>`;
+  return `<div class="timeline ${mode === 'place' || mode === 'challenge' ? 'placing' : ''}">${parts.join('')}</div>`;
 }
 
 function vinyl(p, showArt) {
@@ -1234,15 +1503,22 @@ function vinyl(p, showArt) {
 
 function gameMenu() {
   if (role === 'guest') {
-    return `<div class="gmenu">
+    return `<div class="gmenu">${soundChip()}
       <button class="btn ghost small" data-action="timelines" title="${tr("Everyone's timelines")}">${tr('Timelines')}</button>${langSwitch()}
       <button class="btn ghost small" data-action="leave">${tr('Leave')}</button></div>`;
   }
-  return `<div class="gmenu">${roomChip()}
+  return `<div class="gmenu">${roomChip()}${soundChip()}
     <button class="btn ghost small" data-action="timelines" title="${tr("Everyone's timelines")}">${tr('Timelines')}</button>
     <button class="btn ghost small" data-action="undo" ${undoStack.length ? '' : 'disabled'} title="${tr('Undo (U)')}">${tr('Undo')}</button>
-    <button class="btn ghost small" data-action="setup">${tr('Setup')}</button>${langSwitch()}
+    <button class="btn ghost small" data-action="setup">${tr('Setup')}</button>
+    <button class="btn ghost small danger" data-action="endGame" title="${tr('Stop this game for everyone')}">${tr('End game')}</button>${langSwitch()}
   </div>`;
+}
+
+// Previews on every screen: this screen's own speaker switch.
+function soundChip() {
+  if (roomMusic() !== 'preview') return '';
+  return `<button class="btn ghost small soundchip ${soundOn ? 'on' : ''}" data-action="sound" title="${soundOn ? tr('Mute the music on this screen') : tr('Play the music on this screen')}" aria-pressed="${soundOn}">${soundOn ? '🔊' : '🔇'}</button>`;
 }
 
 function renderGame() {
@@ -1259,9 +1535,13 @@ function renderGame() {
   if (G.allPlay(game)) return renderAllPlay();
 
   if (game.phase === 'deal' || game.phase === 'draw' || !t) {
+    const risk = G.atRisk(game, p);
     stage = `<div class="stage-center">
-      <p class="eyebrow" style="--pc:${p.color}">${tr('Up next')}</p>
+      ${game.pushing ? `<p class="eyebrow" style="--pc:${p.color}">${tr('Keep going')}</p>
       <h1 class="who" style="--pc:${p.color}">${esc(p.name)}</h1>
+      <p class="lead">${tr('{n} cards at risk this turn. One wrong card and they are all gone.', { n: risk })}</p>`
+      : `${recapHtml()}<p class="eyebrow" style="--pc:${p.color}">${tr('Up next')}</p>
+      <h1 class="who" style="--pc:${p.color}">${esc(p.name)}</h1>`}
       ${lastRoundNote()}
       ${mine ? `<button class="btn big" data-action="draw">${guest ? tr('Play my song') : tr('Play {poss} song', { poss: esc(poss(p.name)) })}</button>`
         : waiting(tr('Waiting for {name} to start their song…', { name: esc(p.name) }))}
@@ -1271,14 +1551,19 @@ function renderGame() {
     stage = `<div class="stage-split">
       ${vinyl(p, false)}
       <div class="stage-side">
+        ${game.pushing ? '' : recapHtml(true)}
         <p class="eyebrow" style="--pc:${p.color}">${guest ? tr('Your turn') : tr('{poss} turn', { poss: esc(poss(p.name)) })}</p>
         <h1>${tr('When was this released?')}</h1>
-        <p class="lead">${game.settings.nameBonus ? tr('Pick the gap on your timeline where this song fits, and say the artist and title out loud for a bonus token.') : tr('Pick the gap on your timeline where this song fits.')}</p>
+        <p class="lead">${tr('Tap the gap on your timeline where it fits.')}</p>
+        ${G.atRisk(game, p) ? `<p class="tip risk">${tr('{n} cards at risk this turn', { n: G.atRisk(game, p) })}</p>` : ''}
         <div class="controls">
           <button class="btn round" data-action="play" title="${tr('Play/pause (space)')}">${ui.playing ? '❚❚' : '▶'}</button>
           <button class="btn ghost" data-action="replay" title="${tr('From the start')}">${tr('⟲ Restart')}</button>
-          <button class="btn ghost" data-action="skip" ${G.canSkip(game) ? '' : 'disabled'} title="${tr('Costs 1 token')}">${tr('Skip song')} <span class="cost">1</span></button>
-          <button class="btn ghost" data-action="buy" ${G.canBuy(game) ? '' : 'disabled'} title="${tr('Costs 3 tokens: the card is placed for you')}">${tr('Buy card')} <span class="cost">3</span></button>
+        </div>
+        <div class="controls minor">
+          <button class="btn ghost small" data-action="skip" ${G.canSkip(game) ? '' : 'disabled'} title="${tr('Costs 1 token')}">${tr('Skip song')} <span class="cost">1</span></button>
+          <button class="btn ghost small" data-action="buy" ${G.canBuy(game) ? '' : 'disabled'} title="${tr('Costs 3 tokens: the card is placed for you')}">${tr('Buy card')} <span class="cost">3</span></button>
+          ${game.settings.nameBonus ? `<span class="tip">${tr('Name artist + title out loud: +1 token')}</span>` : ''}
         </div>
         <button class="btn big lock" data-action="lock" ${t.slot == null ? 'disabled' : ''}>${t.slot == null ? tr('Pick a gap first') : tr('Lock it in')}</button>
       </div>
@@ -1289,6 +1574,7 @@ function renderGame() {
     stage = `<div class="stage-split">
       ${vinyl(p, false)}
       <div class="stage-side">
+        ${game.pushing ? '' : recapHtml(true)}
         <p class="eyebrow" style="--pc:${p.color}">${tr('{poss} turn', { poss: esc(poss(p.name)) })}</p>
         <h1>${tr('{name} is guessing', { name: esc(p.name) })}</h1>
         <p class="lead">${tr('Their pick shows up on their timeline below.')}${game.settings.challenges && mePlayer?.tokens ? ' ' + tr('Think they are wrong? You can challenge once they lock it in.') : ''}</p>
@@ -1345,37 +1631,57 @@ function renderGame() {
   } else if (game.phase === 'reveal') {
     tlMode = 'reveal';
     const r = t.result;
+    const key = revealKey();
     const winner = r.winner && game.players.find((x) => x.id === r.winner);
+    const nm = (x) => `<b style="color:${x.color}">${esc(x.name)}</b>`;
+    const lost = r.lost || [];
     let verdict;
-    if (r.bought) verdict = `<span class="good">${tr('{name} bought it.', { name: esc(p.name) })}</span>`;
-    else if (r.correct) verdict = `<span class="good">${tr('Right! {name} keeps the card.', { name: esc(p.name) })}</span>`;
-    else if (winner) verdict = `<span class="steal" style="--pc:${winner.color}">${tr('Wrong spot. {name} steals it!', { name: esc(winner.name) })}</span>`;
-    else verdict = `<span class="bad">${tr('Wrong spot. The card is out.')}</span>`;
-    const next = game.winner ? tr('See who won') : G.goesAgain(game) ? tr('{name} goes again', { name: esc(p.name) }) : tr('Next: {name}', { name: esc(game.players[(game.current + 1) % game.players.length].name) });
+    let stamp = '';
+    let flash = '';
+    if (r.bought) verdict = `<div class="verdict good"><span class="vk">${tr('Bought')}</span><span class="vt">${tr('{name} traded 3 tokens for the card.', { name: nm(p) })}</span></div>`;
+    else if (r.correct) verdict = `<div class="verdict good"><span class="vk">${tr('Right!')}</span><span class="vt">${tr('{name} keeps the card.', { name: nm(p) })}</span></div>`;
+    else if (winner) {
+      stamp = `<span class="stamp" style="--pc:${winner.color};${at(key, 1250)}">${tr('Stolen')}<small>${tr('by {name}', { name: esc(winner.name) })}</small></span>`;
+      flash = `<div class="flash" style="--pc:${winner.color};${at(key, 1200)}"></div>`;
+      verdict = `<div class="verdict steal" style="--pc:${winner.color}"><span class="vk">${tr('Stolen!')}</span><span class="vt">${tr('{name} was wrong, and {thief} had the right spot: the card goes to {thief}.', { name: nm(p), thief: nm(winner) })}</span></div>`;
+    } else verdict = `<div class="verdict bad"><span class="vk">${tr('Wrong spot')}</span><span class="vt">${tr('The card is out.')}</span></div>`;
+    const lostNote = lost.length ? `<p class="lost">${tr('{name} loses every card from this turn:', { name: nm(p) })} ${lost.map((c) => `<s>${esc(c.t)} (${c.y})</s>`).join(', ')}</p>` : '';
+    const push = G.canPush(game);
+    const risk = G.atRisk(game, p);
+    const nextName = game.players[(game.current + 1) % game.players.length].name;
+    const next = game.winner ? tr('See who won') : G.goesAgain(game) ? tr('{name} goes again', { name: esc(p.name) }) : tr('Next: {name}', { name: esc(nextName) });
     const named = game.settings.nameBonus && !r.bought
       ? (mine ? `<button class="named ${t.named ? 'on' : ''}" data-action="named">
           <span class="box">${t.named ? '✓' : ''}</span><span>${tr('{name} named the artist <i>and</i> the title', { name: esc(p.name) })}${r.correct ? `<small>${tr('Right spot too: another turn')}</small>` : ''}</span><span class="cost">+1</span></button>`
         : t.named ? `<p class="lead">${tr('{name} named the artist and the title: +1 token.', { name: esc(p.name) })}</p>` : '')
       : '';
-    stage = `<div class="stage-split">
-      ${vinyl(p, true)}
+    let buttons;
+    if (!mine) buttons = waiting(push ? tr('{name} decides: stop or keep going…', { name: esc(p.name) }) : tr('Waiting for {name} to move on…', { name: esc(p.name) }));
+    else if (push) {
+      buttons = `<p class="tip risk">${risk === 1 ? tr('Keep going and a wrong card loses this one too.') : tr('Keep going and a wrong card loses all {n} cards from this turn.', { n: risk })}</p>
+        <div class="inline wrap"><button class="btn big" data-action="next">${risk === 1 ? tr('Stop: keep the card') : tr('Stop: keep {n} cards', { n: risk })}</button>
+        <button class="btn big ghost hot" data-action="push">${tr('Keep going')} →</button>
+        <button class="btn ghost" data-action="play">${tr(ui.playing ? '❚❚ Pause' : '▶ Keep listening')}</button></div>`;
+    } else {
+      buttons = `<div class="inline wrap"><button class="btn big" data-action="next">${next} →</button>
+        <button class="btn ghost" data-action="play">${tr(ui.playing ? '❚❚ Pause' : '▶ Keep listening')}</button></div>`;
+    }
+    const hold = r.bought ? '' : key;
+    stage = `${hold ? flash : ''}<div class="stage-split">
+      ${vinyl(winner || p, true)}
       <div class="stage-side reveal">
-        <div class="big-card" style="--cc:${yearColor(t.card.y)}">
-          <span class="cyear">${t.card.y}</span>
-          <span class="ctitle">${esc(t.card.t)}</span>
-          <span class="cartist">${esc(t.card.a)}</span>
-        </div>
-        <p class="verdict">${verdict}</p>
-        ${named}
-        ${mine ? `<div class="inline wrap"><button class="btn big" data-action="next">${next} →</button>
-        <button class="btn ghost" data-action="play">${tr(ui.playing ? '❚❚ Pause' : '▶ Keep listening')}</button></div>`
-          : waiting(tr('Waiting for {name} to move on…', { name: esc(p.name) }))}
+        ${bigCard(t.card, hold, stamp)}
+        <div class="after" style="${hold ? at(key, 1150) : ''}">${verdict}${lostNote}</div>
+        <div class="after" style="${hold ? at(key, 1450) : ''}">${named}${buttons}</div>
       </div>
     </div>`;
   }
 
   const spectator = guest && !me ? `<div class="netnote">${tr('You joined during this game: you are watching, and you play in the next one.')}</div>` : '';
-  const myTl = guest && me && me !== p.id ? (() => {
+  const r0 = game.phase === 'reveal' ? t?.result : null;
+  const thief = r0?.stolen && game.players.find((x) => x.id === r0.winner);
+  const stealTl = thief ? `<section class="tl-wrap thief" style="--pc:${thief.color}"><div class="tl-head">${guest && me === thief.id ? tr('Your timeline') : tr('{who} timeline', { who: `<b>${esc(poss(thief.name))}</b>` })} <span class="meta gain">${tr('+1 card, stolen')}</span></div>${timelineHtml(thief, 'reveal')}</section>` : '';
+  const myTl = guest && me && me !== p.id && me !== thief?.id ? (() => {
     const mp = game.players.find((x) => x.id === me);
     return `<section class="tl-wrap mine" style="--pc:${mp.color}"><div class="tl-head">${tr('Your timeline')} <span class="meta">${mp.timeline.length === 1 ? tr('1 card') : tr('{n} cards', { n: mp.timeline.length })}</span></div>${timelineHtml(mp, 'view')}</section>`;
   })() : '';
@@ -1399,7 +1705,7 @@ function renderGame() {
     }
   }
 
-  return `<div class="game ${guest ? 'is-guest' : ''}">
+  return `<div class="game ${guest ? 'is-guest' : ''} ${stealTl || myTl ? 'two-tl' : ''}">
     <header class="gtop">${logo(true)}<div class="scores">${scoreboard()}</div>${gameMenu()}</header>
     ${hostBanner()}${spectator}${ask}
     <main class="stage">${stage}</main>
@@ -1407,7 +1713,7 @@ function renderGame() {
       <div class="tl-head">${guest && me === p.id ? tr('Your timeline') : tr('{who} timeline', { who: `<b>${esc(poss(p.name))}</b>` })} <span class="meta">${p.timeline.length === 1 ? tr('1 card') : tr('{n} cards', { n: p.timeline.length })}${tlMode === 'challenge' && ui.challenger ? ` · ${tr('{name} is picking a gap', { name: esc(game.players.find((x) => x.id === ui.challenger).name) })}` : ''}</span></div>
       ${timelineHtml(p, tlMode)}
     </section>
-    ${myTl}
+    ${stealTl}${myTl}
   </div>`;
 }
 
@@ -1437,7 +1743,7 @@ function renderAllPlay() {
 
   if (game.phase === 'draw' || game.phase === 'deal' || !t) {
     stage = `<div class="stage-center">
-      ${eyebrow}
+      ${recapHtml()}${eyebrow}
       <h1 class="who" style="--pc:var(--gold)">${tr('Everyone plays')}</h1>
       <p class="lead">${tr(MODE_HINT[mode])}</p>
       ${game.teams ? `<p class="hint">${tr('Generation war: the songs take turns between the two eras.')}</p>` : ''}
@@ -1545,18 +1851,15 @@ function renderAllPlay() {
       focus = w || (guest ? mePlayer : null);
     }
     if (focus) tlMode = 'reveal';
+    const key = r.bought ? '' : revealKey();
     stage = `<div class="stage-split">
       ${vinyl(focus || { color: 'var(--gold)' }, true)}
       <div class="stage-side reveal">
-        <div class="big-card" style="--cc:${yearColor(t.card.y)}">
-          <span class="cyear">${t.card.y}</span>
-          <span class="ctitle">${esc(t.card.t)}</span>
-          <span class="cartist">${esc(t.card.a)}</span>
-        </div>
-        <p class="verdict">${verdict}</p>
-        ${detail}
-        ${guest && !me ? '' : `<div class="inline wrap"><button class="btn big" data-action="next">${game.winner ? tr('See who won') : tr('Next song')} →</button>
-          ${guest ? '' : `<button class="btn ghost" data-action="play">${tr(ui.playing ? '❚❚ Pause' : '▶ Keep listening')}</button>`}</div>`}
+        ${bigCard(t.card, key)}
+        <div class="after" style="${key ? at(key, 1150) : ''}"><p class="verdict-line">${verdict}</p>
+        ${detail}</div>
+        <div class="after" style="${key ? at(key, 1450) : ''}">${guest && !me ? '' : `<div class="inline wrap"><button class="btn big" data-action="next">${game.winner ? tr('See who won') : tr('Next song')} →</button>
+          ${guest ? '' : `<button class="btn ghost" data-action="play">${tr(ui.playing ? '❚❚ Pause' : '▶ Keep listening')}</button>`}</div>`}</div>
       </div>
     </div>`;
   }
@@ -1637,7 +1940,7 @@ function renderModal() {
       <h2>${t('Join on your phone')}</h2>
       <p class="hint">${t('Scan the code, or open {url} and type the code:', { url: `<b>${esc(location.host)}</b>` })}</p>
       <span class="room-code huge">${esc(hostRoom.code)}</span>
-      <p class="hint">${t('The music keeps playing from this device.')}</p></div></div>`;
+      <p class="hint">${setup.music === 'preview' ? t('The music plays on every phone too.') : t('The music keeps playing from this device.')}</p></div></div>`;
   } else if (m.type === 'link') {
     body = `<h2>${t('Setup link')}</h2><p class="hint">${t('Copy this link:')}</p><textarea readonly>${esc(m.url)}</textarea>`;
   }
@@ -1652,6 +1955,7 @@ $app.addEventListener('click', async (e) => {
   if (el.dataset.action === 'closeModal' && e.target.closest('[data-stop]') && !e.target.closest('.close')) return;
   const a = el.dataset.action;
   const id = el.dataset.id;
+  if ((a === 'next' || a === 'push') && !revealSettled()) return; // let the reveal land first
   const player = id && setup.players.find((p) => p.id === id);
   if (role === 'guest' && game && G.allPlay(game) && ['draw', 'play', 'replay', 'skip', 'next', 'guess', 'reguess', 'revealGuesses', 'buzz', 'sbuy', 'slot', 'lock', 'giveUp'].includes(a)) {
     const me = myPlayerId();
@@ -1676,7 +1980,7 @@ $app.addEventListener('click', async (e) => {
     sendAct(a);
     return;
   }
-  if (role === 'guest' && game && ['draw', 'play', 'replay', 'skip', 'buy', 'lock', 'reveal', 'named', 'next', 'slot', 'challenger', 'chYes', 'chPass', 'chBack'].includes(a)) {
+  if (role === 'guest' && game && ['draw', 'play', 'replay', 'skip', 'buy', 'lock', 'reveal', 'named', 'next', 'push', 'slot', 'challenger', 'chYes', 'chPass', 'chBack'].includes(a)) {
     const me = myPlayerId();
     if (a === 'chYes') { if (id === me && game.phase === 'challenge') { ui.challenger = me; render(); } return; }
     if (a === 'chBack') { ui.challenger = null; render(); return; }
@@ -1718,14 +2022,14 @@ $app.addEventListener('click', async (e) => {
       case 'sbuy': return doSprintBuy(id);
       case 'slot': act(() => G.chooseSlot(game, +el.dataset.slot)); return;
       case 'lock': return doSprintLock();
-      case 'buy': case 'named': case 'challenger': case 'chYes': case 'chPass': case 'reveal': return;
+      case 'buy': case 'named': case 'challenger': case 'chYes': case 'chPass': case 'reveal': case 'push': return;
       default: // play, replay, skip, next, undo, menus: the shared handlers below
     }
   }
   if (role !== 'guest' && game && ui.view === 'game' && !G.allPlay(game)) {
     // Only the screen whose move it is gets to make it (see mayAct).
     const turnHere = mayAct(G.activePlayer(game).id);
-    if (['draw', 'skip', 'buy', 'lock', 'named', 'next'].includes(a) && !turnHere) return;
+    if (['draw', 'skip', 'buy', 'lock', 'named', 'next', 'push'].includes(a) && !turnHere) return;
     if (a === 'slot' && game.phase === 'listen' && !turnHere) return;
     if (a === 'slot' && game.phase === 'challenge' && ui.challenger && !mayAct(ui.challenger)) return;
     if (a === 'reveal' && (!turnHere || (roomGame() && G.pendingChallengers(game).length))) return;
@@ -1763,6 +2067,7 @@ $app.addEventListener('click', async (e) => {
         link.post('kick', { pid: player.remote }).catch(() => {});
         delete hostRoom.members[player.remote];
         saveRoom();
+        dropRemotePlayer(player.remote);
       }
       setup.players = setup.players.filter((p) => p.id !== id);
       setup.packs.forEach((p) => { if (p.owner === id) p.owner = 'all'; });
@@ -1826,7 +2131,20 @@ $app.addEventListener('click', async (e) => {
       if (game && game.phase !== 'over' && !confirm(t('Start over? The current game will be lost.'))) return;
       return startGame();
     case 'resume': ui.view = 'game'; render(); return;
-    case 'setup': ui.view = 'setup'; refreshDevices(); render(); return;
+    case 'setup':
+      if (game?.phase === 'over') return endGame(); // a finished game is done: leaving it clears it
+      ui.view = 'setup'; refreshDevices(); render(); return;
+    case 'endGame':
+      if (game && game.phase !== 'over' && !confirm(t('End this game? Everyone goes back to the lobby and it can\'t be resumed.'))) return;
+      return endGame();
+    case 'push': return doPush();
+    case 'music': if (id === 'spotify' || id === 'preview') { setup.music = id; saveSetup(); render(); } return;
+    case 'sound':
+      soundOn = !soundOn;
+      store.set('nd.sound', soundOn);
+      if (soundOn) { soundBlocked = false; unlockAudio(); } else applyAudio();
+      render(); return;
+    case 'soundUnblock': soundBlocked = false; unlockAudio(); render(); return;
     case 'again': await stopMusic(); return startGame();
     case 'draw': sp?.activate(); return beginTurn();
     case 'play': return togglePlay();
@@ -1913,7 +2231,7 @@ document.addEventListener('keydown', (e) => {
     e.preventDefault();
     if (game.phase === 'listen' && t.slot != null) { act(() => G.lockIn(game)); autoReveal(); }
     else if (game.phase === 'challenge' && !(roomGame() && G.pendingChallengers(game).length)) { ui.challenger = null; act(() => G.reveal(game)); }
-    else if (game.phase === 'reveal') nextTurn();
+    else if (game.phase === 'reveal') { if (revealSettled()) nextTurn(); }
     else if (game.phase === 'draw') beginTurn();
   }
 });
@@ -1936,7 +2254,7 @@ function allPlayKey(e) {
     return;
   }
   if (e.key === 'Enter') {
-    if (game.phase === 'reveal') { e.preventDefault(); nextTurn(); } else if (game.phase === 'draw') { e.preventDefault(); beginTurn(); }
+    if (game.phase === 'reveal') { e.preventDefault(); if (revealSettled()) nextTurn(); } else if (game.phase === 'draw') { e.preventDefault(); beginTurn(); }
   }
 }
 
@@ -1969,6 +2287,7 @@ async function boot() {
   } else if (guestSeat) connectGuest();
   else if (hostRoom) connectHost();
 
+  syncClock();
   if (role !== 'guest') await startSpotify();
   if (game && game.phase === 'listen') ui.started = null;
   render();

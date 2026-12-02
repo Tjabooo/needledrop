@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 // Needledrop static server: serves public/, plus /config.json (the Spotify Client ID), /api/health and the
-// room relay (/api/rooms, see rooms.js) for games where everyone plays on their own phone.
+// room relay (/api/rooms, see rooms.js) for games where everyone plays on their own phone, and song previews
+// (/api/preview, see preview.js) for music on every screen.
 // No dependencies. Settings come from environment variables or a .env file next to this script.
 import { createServer } from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
@@ -8,6 +9,7 @@ import { readFileSync, existsSync } from 'node:fs';
 import { extname, join, normalize, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { handleRooms } from './rooms.js';
+import { handlePreview } from './preview.js';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const envFile = join(root, '.env');
@@ -44,6 +46,8 @@ function send(res, status, body, type, extra = {}) {
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://x');
   if (url.pathname.startsWith('/api/rooms')) { await handleRooms(req, res, url); return; }
+  if (url.pathname === '/api/preview' || url.pathname.startsWith('/api/preview/')) { await handlePreview(req, res, url); return; }
+  if (url.pathname === '/api/time') return send(res, 200, JSON.stringify({ now: Date.now() }), 'application/json', { 'Cache-Control': 'no-store' });
   if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, 'Method not allowed', 'text/plain');
   if (url.pathname === '/config.json') {
     return send(res, 200, JSON.stringify({ spotifyClientId: CLIENT_ID }), 'application/json', { 'Cache-Control': 'no-store' });

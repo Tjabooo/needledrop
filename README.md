@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/Tjabooo/needledrop/actions/workflows/ci.yml/badge.svg)](https://github.com/Tjabooo/needledrop/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/Tjabooo/needledrop?include_prereleases&sort=semver)](https://github.com/Tjabooo/needledrop/releases) [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-A music timeline party game for one laptop (or everyone's phones): Spotify plays a mystery song, the player whose turn it is slots it into their timeline by release year, and the first to build a timeline of 10 cards wins.
+A music timeline party game for one laptop (or everyone's phones): a mystery song plays (Spotify, or 30-second clips on every screen), the player whose turn it is slots it into their timeline by release year, and the first to build a timeline of 10 cards wins.
 
 Made for mixed-age game nights: each player can get songs from the years they grew up with, so a metal fan born in 1969 and a pop kid born in 2006 both have a fair shot.
 
@@ -11,6 +11,7 @@ Made for mixed-age game nights: each player can get songs from the years they gr
 ## Features
 
 - **One device, whole table.** Pass-and-play on a laptop: big type, keyboard shortcuts, no phones or cards needed.
+- **Music on every screen.** Pick *Clips on every screen* and a 30-second preview of each song plays on every phone and computer in the room at the same time, synced to the server clock. No Spotify account needed, made for game nights over Discord (no screen sharing). Or keep *Spotify on this screen* for full songs.
 - **Or everyone on their own phone.** The host opens a room; the others scan the QR code (or type the four-letter code) and each gets their own screen: their timeline, their turn, their challenges. The host's device runs the game, plays the music and controls the settings. Players at the laptop and players on phones can mix.
 - **Plays through Spotify.** In the browser itself (Web Playback SDK), or on any Spotify app on the network (Spotify Connect). Nothing on screen gives the song away until the reveal.
 - **Song packs in two clicks.** Pick one or more genres and decades: *Metal + Hard rock · '70s–'90s*, *Swedish · 2010s*, *Everything · '80s–2000s*.
@@ -41,8 +42,12 @@ Made for mixed-age game nights: each player can get songs from the years they gr
 
 1. The song starts playing. The active player clicks the gap on their timeline where it belongs (or uses ← →) and locks it in. Saying the artist and title out loud earns a token.
 2. Anyone with a token can challenge: spend it and pick a different gap.
-3. Reveal. A correct placement keeps the card; a wrong one goes to the first challenger who was right, otherwise it is discarded.
+3. Reveal. The card turns over, then the verdict lands. A correct placement keeps the card; a wrong one goes to the first challenger who was right (a big **Stolen!** moment on every screen, with the card landing on the thief's timeline), otherwise it is discarded.
 4. First to the target number of cards wins.
+
+The next screen shows what happened to the last song, so nobody has to have caught the reveal. In room games the next player starts their own song.
+
+**Push your luck** (optional rule): after a right card you choose to **stop**, which makes this turn's cards safe, or **keep going** and draw another card on the same turn. One wrong card (or a steal) and every card from that turn is gone; cards from earlier turns stay. Cards at risk don't count toward winning until you stop.
 
 Keys: **space** play/pause · **← →** move between gaps · **enter** lock in / reveal / next · **U** undo.
 
@@ -60,6 +65,10 @@ Pick one under **Rules → Game mode**. Phones in a room play along in every mod
 | ![Year auction reveal](docs/auction.png) | ![Intro sprint](docs/sprint.png) |
 
 ## Requirements
+
+Nothing, with *Clips on every screen*: the server finds each song's 30-second preview on Deezer (iTunes as a fallback), keeps it in memory and serves it under an opaque id, so phones never see which song it is.
+
+For full songs with *Spotify on this screen*:
 
 - **Spotify Premium** for the account that plays the music (Spotify only allows playback control for Premium).
 - A Spotify app Client ID (free, two minutes):
@@ -92,6 +101,7 @@ Put it behind any HTTPS reverse proxy or tunnel for use on other devices: Spotif
 | `PORT` | `8150` | HTTP port |
 | `HOST` | `127.0.0.1` | Listen address |
 | `SPOTIFY_CLIENT_ID` | empty | Default Spotify app for every visitor (each browser can still use its own) |
+| `PREVIEW_OFFLINE` | empty | `1` = no Deezer/iTunes lookups, every song gets a short test tone (used by the tests) |
 
 ## Adding songs
 
@@ -106,6 +116,7 @@ Use the **original** release year (not a remaster or compilation). Tags: `rock h
 ## How it works
 
 - Static page (`public/`) plus a tiny Node server (`server.js`) that serves it and `/config.json`.
+- Clips (`preview.js`): `POST /api/preview {a, t}` looks the song up (Deezer, then iTunes, matched with the same rules as Spotify), downloads the 30-second clip into memory (capped at 96 MB) and returns an id; `GET /api/preview/ID` serves it with Range support (iOS needs it). The host broadcasts `{id, playing, pos, at}` with `at` on the server clock (`/api/time`), and every screen seeks to the same spot.
 - Rooms (`rooms.js`): an in-memory relay. The host device stays in charge of the game and pushes a trimmed copy (no hidden song, no deck) to the phones over server-sent events; phones post their moves back and the host checks each one against the rules. A host that reconnects after a server restart re-creates its room with the same code and seats. `public/qr.js` draws the join QR code (no dependencies).
 - `public/game.js`: the rules as pure functions (placement, challenges, tokens, packs, deck building), shared with the tests.
 - `public/spotify.js`: PKCE login (no client secret anywhere), the Web Playback SDK player, playback control and search.

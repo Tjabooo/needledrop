@@ -126,7 +126,7 @@ function stream(req, res, room, who) {
     const wasOnline = set.size > 0;
     set.add(res);
     res.write(frame({ type: 'hello', pid: who.pid, name: who.name, host: room.hostStreams.size > 0 }));
-    if (room.state) res.write(`data: {"type":"state","state":${room.state}}\n\n`);
+    if (room.state) res.write(`data: {"type":"state","now":${Date.now()},"state":${room.state}}\n\n`);
     if (!wasOnline) toHost(room, { type: 'presence', online: online(room) });
   }
   const beat = setInterval(() => res.write(': ping\n\n'), HEARTBEAT_MS);
@@ -210,8 +210,8 @@ export async function handleRooms(req, res, url) {
         if (!isHost) return json(res, 403, { error: 'Only the host can do that.' }), true;
         const state = JSON.stringify(body.state ?? null);
         room.state = state;
-        toMembers(room, `data: {"type":"state","state":${state}}\n\n`);
-        return json(res, 200, { ok: true }), true;
+        toMembers(room, `data: {"type":"state","now":${Date.now()},"state":${state}}\n\n`);
+        return json(res, 200, { ok: true, now: Date.now() }), true;
       }
       case 'act': {
         if (!member) return json(res, 403, { error: 'Not in this room.' }), true;

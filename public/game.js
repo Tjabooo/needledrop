@@ -31,6 +31,7 @@ export const DEFAULT_SETTINGS = {
   startAt: 'start', // start | 30 | random
   mode: 'classic', // classic | auction (everyone guesses a year) | sprint (buzz in on growing clips)
   war: false, // generation war: two teams split by birth year, each gets songs from the other team's youth
+  pushLuck: false, // classic: after a right card, stop (bank this turn's cards) or keep drawing and risk them all
 };
 
 export const MODES = ['classic', 'auction', 'sprint'];
@@ -213,6 +214,57 @@ export function activePlayer(g) {
   return g.players[g.current];
 }
 
+// ---------- push your luck ----------
+// g.run = { player, cards: [keys] }: the cards the active player won this turn and hasn't banked yet. They sit on the
+// timeline but don't count until the player stops; a wrong card throws them all out again.
+
+const pushOn = (g) => !!g.settings.pushLuck && !allPlay(g);
+
+export function atRisk(g, p) {
+  return pushOn(g) && g.run && p && g.run.player === p.id ? g.run.cards.length : 0;
+}
+
+// Cards that count (the ones at risk this turn don't).
+export const banked = (g, p) => p.timeline.length - atRisk(g, p);
+
+function runWon(g, p, card) {
+  if (!pushOn(g)) return;
+  if (!g.run || g.run.player !== p.id) g.run = { player: p.id, cards: [] };
+  g.run.cards.push(card.k);
+}
+
+// A wrong card while pushing: every unbanked card of this turn goes off the timeline. Returns the lost cards.
+function runLost(g, p) {
+  if (!pushOn(g) || !g.run || g.run.player !== p.id || !g.run.cards.length) { g.run = null; return []; }
+  const lost = p.timeline.filter((c) => g.run.cards.includes(c.k));
+  p.timeline = p.timeline.filter((c) => !g.run.cards.includes(c.k));
+  g.run = null;
+  return lost;
+}
+
+// Right card (not stolen): the player may keep going on the same turn.
+export function canPush(g) {
+  const r = g.turn?.result;
+  return pushOn(g) && g.phase === 'reveal' && !!r && r.correct && r.winner === activePlayer(g).id;
+}
+
+// Keep going: draw another card on the same turn, everything won so far stays at risk.
+export function pushLuck(g) {
+  if (!canPush(g)) return false;
+  g.recap = recapOf(g);
+  g.log.push({ type: 'push', player: activePlayer(g).id, risk: g.run?.cards.length || 0 });
+  g.songNo = (g.songNo || 0) + 1;
+  g.turn = null;
+  g.phase = 'draw';
+  g.pushing = true; // the next card is part of the same turn (no "up next" screen)
+  return true;
+}
+
+// Stop: this turn's cards are safe for good.
+function bank(g) {
+  if (g.run) { g.run = null; checkWinner(g, true); }
+}
+
 export function dealStarter(g, playerIndex, card) {
   const p = g.players[playerIndex];
   p.timeline = insertSorted(p.timeline, { ...card, starter: true });
@@ -267,6 +319,7 @@ export function buy(g) {
   p.tokens -= 3;
   g.turn.bought = true;
   p.timeline = insertSorted(p.timeline, g.turn.card);
+  runWon(g, p, g.turn.card);
   g.turn.result = { correct: true, winner: p.id, bought: true };
   g.phase = 'reveal';
   checkWinner(g);
@@ -331,10 +384,13 @@ function resolve(g) {
   const { card, slot, challengers } = g.turn;
   const correct = slotFits(p.timeline, slot, card.y);
   let winner = null;
+  let lost = [];
   if (correct) {
     p.timeline = insertSorted(p.timeline, card);
+    runWon(g, p, card);
     winner = p.id;
   } else {
+    lost = runLost(g, p);
     const c = challengers.find((x) => slotFits(p.timeline, x.slot, card.y));
     if (c) {
       const cp = g.players.find((x) => x.id === c.player);
@@ -342,8 +398,8 @@ function resolve(g) {
       winner = cp.id;
     }
   }
-  g.turn.result = { correct, winner, stolen: !correct && !!winner };
-  g.log.push({ type: 'turn', player: p.id, card: card.k, year: card.y, correct, winner });
+  g.turn.result = { correct, winner, stolen: !correct && !!winner, ...(lost.length ? { lost } : {}) };
+  g.log.push({ type: 'turn', player: p.id, card: card.k, year: card.y, correct, winner, lost: lost.length });
   checkWinner(g);
 }
 
@@ -369,11 +425,11 @@ export function scoreSides(g) {
       const players = g.players.filter((p) => p.team === tm.id);
       return {
         id: tm.id, team: tm, players, target: g.settings.target * players.length,
-        cards: players.reduce((n, p) => n + p.timeline.length, 0), tokens: players.reduce((n, p) => n + p.tokens, 0),
+        cards: players.reduce((n, p) => n + banked(g, p), 0), tokens: players.reduce((n, p) => n + p.tokens, 0),
       };
     });
   }
-  return g.players.map((p) => ({ id: p.id, team: null, players: [p], target: g.settings.target, cards: p.timeline.length, tokens: p.tokens }));
+  return g.players.map((p) => ({ id: p.id, team: null, players: [p], target: g.settings.target, cards: banked(g, p), tokens: p.tokens }));
 }
 
 const sideOf = (g, p) => scoreSides(g).find((s) => s.players.some((x) => x.id === p.id));
@@ -390,18 +446,20 @@ function pickWinners(g, list) {
   g.winner = g.winners[0];
 }
 
-function checkWinner(g) {
+// stopping: the active player just ended their turn (push your luck can't keep it open any more).
+function checkWinner(g, stopping = false) {
+  const open = !stopping && canPush(g);
   const all = scoreSides(g);
   const reached = all.filter((s) => s.cards >= s.target);
   g.winner = null;
   g.winners = null;
   g.winSides = null;
   if (!reached.length) { g.finalRound = false; return; }
-  if (allPlay(g) || !g.settings.equalTurns) { pickWinners(g, reached); return; } // all-play: everyone heard every song
+  if (allPlay(g) || !g.settings.equalTurns) { if (!open) pickWinners(g, reached); return; } // all-play: everyone heard every song
   // Last round: the players after the active one (in turn order) still get their turn,
   // so the game ends once the last seat has played.
   g.finalRound = true;
-  if (g.current === g.players.length - 1 && !goesAgain(g)) pickWinners(g, all);
+  if (g.current === g.players.length - 1 && !goesAgain(g) && !open) pickWinners(g, all);
 }
 
 // The player (or team) who reached the target first and started the last round (equal-turns games).
@@ -420,9 +478,25 @@ export function goesAgain(g) {
   return !!(g.settings.nameBonus && t && t.result && t.result.correct && !t.result.bought && t.named);
 }
 
+// What happened to the last song, for the "last song" line on the next screen.
+function recapOf(g) {
+  const t = g.turn;
+  if (!t || !t.result || !t.card) return null;
+  const r = t.result;
+  const p = allPlay(g) ? null : activePlayer(g);
+  return {
+    card: { y: t.card.y, a: t.card.a, t: t.card.t }, player: p?.id || null,
+    winners: r.winners || (r.winner ? [r.winner] : []), correct: !!r.correct, stolen: !!r.stolen, bought: !!r.bought,
+    lost: (r.lost || []).length, kept: p && g.run?.player === p.id ? g.run.cards.length : 0,
+  };
+}
+
 export function nextTurn(g) {
+  g.recap = recapOf(g);
+  g.pushing = false;
+  bank(g); // push your luck: stopping makes this turn's cards count (and may win the game)
   if (g.winner) { g.phase = 'over'; g.turn = null; return; }
-  if (g.finalRound && g.current === g.players.length - 1 && !goesAgain(g)) { checkWinner(g); g.phase = 'over'; g.turn = null; return; }
+  if (g.finalRound && g.current === g.players.length - 1 && !goesAgain(g)) { checkWinner(g, true); g.phase = 'over'; g.turn = null; return; }
   if (goesAgain(g)) {
     g.log.push({ type: 'again', player: activePlayer(g).id });
   } else {
@@ -539,7 +613,7 @@ export function sprintGiveUp(g) {
 
 export function standings(g) {
   return g.players
-    .map((p) => ({ id: p.id, name: p.name, color: p.color, cards: p.timeline.length, tokens: p.tokens }))
+    .map((p) => ({ id: p.id, name: p.name, color: p.color, cards: banked(g, p), tokens: p.tokens }))
     .sort((a, b) => b.cards - a.cards || b.tokens - a.tokens);
 }
 
@@ -665,4 +739,35 @@ export function decodeSetup(s) {
   const data = JSON.parse(new TextDecoder().decode(bytes));
   if (!Array.isArray(data.players) || !Array.isArray(data.packs)) throw new Error('bad setup');
   return data;
+}
+
+// A player left the room mid-game: they're out of the game. Their song (if it was their turn) is dropped and the
+// next player is up; a challenge they had placed is refunded to nobody (they're gone).
+export function removePlayer(g, playerId) {
+  const i = g.players.findIndex((p) => p.id === playerId);
+  if (i < 0 || g.players.length < 2) return false;
+  const wasActive = i === g.current && !allPlay(g);
+  if (g.run?.player === playerId) g.run = null;
+  g.players.splice(i, 1);
+  if (g.teams) for (const tm of g.teams) tm.members = tm.members.filter((id) => id !== playerId);
+  const t = g.turn;
+  if (t) {
+    t.challengers = (t.challengers || []).filter((c) => c.player !== playerId);
+    t.passed = (t.passed || []).filter((id) => id !== playerId);
+    t.out = (t.out || []).filter((id) => id !== playerId);
+    if (t.guesses) delete t.guesses[playerId];
+    if (t.buzz === playerId) {
+      Object.assign(t, { buzz: null, slot: null });
+      if (g.phase === 'buzzed') g.phase = 'sprint';
+    }
+  }
+  if (wasActive) {
+    // Their turn ends without a result; the player after them (now at index i) is up.
+    g.pushing = false;
+    if (g.phase !== 'over') { g.turn = null; g.phase = 'draw'; g.songNo = (g.songNo || 0) + 1; }
+    if (i >= g.players.length) { g.current = 0; g.round += 1; } else g.current = i;
+  } else if (i < g.current) g.current -= 1;
+  g.log.push({ type: 'left', player: playerId });
+  if (g.phase !== 'over') checkWinner(g, wasActive);
+  return true;
 }

@@ -380,3 +380,95 @@ test('intro sprint: everyone wrong = card out; buying costs three tokens', () =>
   assert.equal(g.players[1].timeline.length, 2);
   assert.ok(G.canSkip(g) === false, 'no skipping after the reveal');
 });
+
+// ---------- push your luck ----------
+
+const pcard = (y, k = 'k' + y) => ({ k, y, a: 'A', t: 'T' + y });
+function pushGame(extra = {}) {
+  const g = G.newGame({ players: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }], settings: { pushLuck: true, challenges: false, target: 4, ...extra } });
+  G.dealStarter(g, 0, pcard(1980));
+  G.dealStarter(g, 1, pcard(1990));
+  g.phase = 'draw';
+  return g;
+}
+const place = (g, c, slot) => { G.startTurn(g, c); G.chooseSlot(g, slot); G.lockIn(g); };
+
+test('push your luck: keep going, then stop banks the cards', () => {
+  const g = pushGame();
+  place(g, pcard(1970), 0);
+  assert.ok(g.turn.result.correct);
+  assert.ok(G.canPush(g));
+  assert.equal(G.atRisk(g, g.players[0]), 1);
+  assert.equal(G.banked(g, g.players[0]), 1);
+  assert.ok(G.pushLuck(g));
+  assert.equal(g.phase, 'draw');
+  assert.equal(g.current, 0, 'same player keeps the turn');
+  place(g, pcard(2000), 2);
+  assert.equal(G.atRisk(g, g.players[0]), 2);
+  G.nextTurn(g); // stop
+  assert.equal(G.atRisk(g, g.players[0]), 0);
+  assert.equal(G.banked(g, g.players[0]), 3);
+  assert.equal(g.current, 1);
+});
+
+test('push your luck: a wrong card loses every card of the turn, earlier cards stay', () => {
+  const g = pushGame();
+  place(g, pcard(1970), 0);
+  G.pushLuck(g);
+  place(g, pcard(2000), 2);
+  G.pushLuck(g);
+  place(g, pcard(1975), 3); // wrong: 1975 after 2000
+  assert.equal(g.turn.result.correct, false);
+  assert.equal(g.turn.result.lost.length, 2);
+  assert.deepEqual(g.players[0].timeline.map((c) => c.y), [1980]);
+  assert.ok(!G.canPush(g));
+  G.nextTurn(g);
+  assert.equal(g.current, 1);
+});
+
+test('push your luck: reaching the target only wins once the player stops', () => {
+  const g = pushGame({ target: 3, equalTurns: false });
+  place(g, pcard(1970), 0);
+  G.pushLuck(g);
+  place(g, pcard(2000), 2);
+  assert.equal(g.players[0].timeline.length, 3);
+  assert.equal(g.winner, null, 'unbanked cards do not win');
+  G.nextTurn(g);
+  assert.equal(g.phase, 'over');
+  assert.equal(g.winner, 'a');
+});
+
+test('push your luck: off by default, nothing at risk', () => {
+  const g = pushGame({ pushLuck: false });
+  place(g, pcard(1970), 0);
+  assert.ok(!G.canPush(g));
+  assert.equal(G.atRisk(g, g.players[0]), 0);
+});
+
+test('removePlayer: the leaver is out, the next player is up', () => {
+  const g = G.newGame({ players: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }, { id: 'c', name: 'C' }] });
+  g.phase = 'draw';
+  g.current = 1;
+  G.startTurn(g, pcard(1970));
+  assert.ok(G.removePlayer(g, 'b'));
+  assert.deepEqual(g.players.map((p) => p.id), ['a', 'c']);
+  assert.equal(G.activePlayer(g).id, 'c');
+  assert.equal(g.phase, 'draw');
+  // someone before the active player leaves: the turn stays with the same person
+  G.startTurn(g, pcard(1971));
+  assert.ok(G.removePlayer(g, 'a'));
+  assert.equal(G.activePlayer(g).id, 'c');
+  assert.equal(g.phase, 'listen');
+});
+
+test('removePlayer: a pending challenger leaving no longer blocks the reveal', () => {
+  const g = G.newGame({ players: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }, { id: 'c', name: 'C' }] });
+  G.dealStarter(g, 0, pcard(1980));
+  g.phase = 'draw';
+  place(g, pcard(1970), 0);
+  assert.equal(g.phase, 'challenge');
+  assert.equal(G.pendingChallengers(g).length, 2);
+  G.passChallenge(g, 'c');
+  G.removePlayer(g, 'b');
+  assert.equal(G.pendingChallengers(g).length, 0);
+});

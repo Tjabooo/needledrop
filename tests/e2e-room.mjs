@@ -15,7 +15,7 @@ let ok = 0, bad = 0;
 const check = (name, cond, extra = '') => { cond ? ok++ : bad++; console.log(`${cond ? 'PASS' : 'FAIL'} ${name}${extra ? ` (${extra})` : ''}`); };
 
 const root = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..');
-const server = spawn(process.execPath, [path.join(root, 'server.js')], { env: { ...process.env, PORT: String(PORT), SPOTIFY_CLIENT_ID: '' }, stdio: 'ignore' });
+const server = spawn(process.execPath, [path.join(root, 'server.js')], { env: { ...process.env, PORT: String(PORT), SPOTIFY_CLIENT_ID: '', PREVIEW_OFFLINE: '1' }, stdio: 'ignore' });
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'nd-e2e-room-'));
 const chrome = spawn(CHROME, ['--headless=new', '--mute-audio', '--no-first-run', '--disable-gpu', `--user-data-dir=${profile}`,
   `--remote-debugging-port=${DBG}`, '--window-size=1440,900', 'about:blank'], { stdio: 'ignore' });
@@ -120,9 +120,12 @@ try {
   check('reveal comes once everyone answered', await host.until(`JSON.parse(localStorage.getItem('nd.game')).phase === 'reveal'`));
   check('phone sees the reveal', await phone.until(`!!document.querySelector('.big-card')`));
   check('phone waits for the host to move on', await phone.ev(`!document.querySelector('[data-action="next"]') && !!document.querySelector('.waiting')`));
-  await host.click('[data-action="next"]');
+  await sleep(1600); await host.click('[data-action="next"]');
 
-  // Mor's turn, played from the phone
+  // Mor's turn, played from the phone: the recap stays up until Mor starts the song
+  check('phone gets the up-next screen with the recap', await phone.until(`!!document.querySelector('[data-action="draw"]') && !!document.querySelector('.recap')`));
+  await phone.shot('phone-upnext.png');
+  await phone.click('[data-action="draw"]');
   check('phone gets its turn', await phone.until(`!!document.querySelector('[data-action="lock"]') && document.body.innerText.toLowerCase().includes('your turn')`));
   await phone.shot('phone-turn.png');
   check('host has no turn controls on the phone\'s turn', await host.until(`!document.querySelector('[data-action="lock"], [data-action="skip"], [data-action="buy"]') && !!document.querySelector('.waiting, .stage h1')`));
@@ -142,7 +145,7 @@ try {
   await phone.click('[data-action="named"]');
   check('phone name bonus reaches the host', await host.until(`JSON.parse(localStorage.getItem('nd.game')).turn.named === true`));
   await phone.shot('phone-reveal.png');
-  await phone.click('[data-action="next"]');
+  await sleep(1600); await phone.click('[data-action="next"]');
   check('phone next moves the game on', await host.until(`(g => g.log.filter((l) => l.type === 'turn').length === 2 && g.phase !== 'reveal')(JSON.parse(localStorage.getItem('nd.game')))`));
   await host.shot('room-host-game.png');
 
@@ -154,10 +157,10 @@ try {
   await host.click('[data-action="start"]');
   check('auction: phone gets a year box', await phone.until(`!!document.querySelector('.guess-me input')`));
   check('auction: host shows the phone player as guessing', await host.until(`document.body.innerText.includes('guessing on their phone')`));
-  await host.ev(`(() => { const r = document.querySelector('.guess-rows input'); r.value = '1980'; r.closest('.guess-row').querySelector('[data-action="guess"]').click(); })()`);
+  await host.ev(`(() => { const r = document.querySelector('.guess-rows input'); r.value = '1901'; r.closest('.guess-row').querySelector('[data-action="guess"]').click(); })()`);
   await host.until(`Object.keys(JSON.parse(localStorage.getItem('nd.game')).turn.guesses).length === 1`);
   await sleep(400);
-  check('auction: phone never gets the other year', !(await phone.ev(`document.body.innerText.includes('1980')`)));
+  check('auction: phone never gets the other year', !(await phone.ev(`document.body.innerText.includes('1901')`)));
   await phone.ev(`document.querySelector('.guess-me input').value = '1990'`);
   await phone.shot('phone-auction-guess.png');
   await phone.click('.guess-me [data-action="guess"]');
@@ -199,11 +202,33 @@ try {
   check('phone keeps its own pick after that', await phone.ev(`document.documentElement.lang === 'en'`));
   await host.click('[data-action="lang"]');
 
-  // leaving: the host drops the player from setup (the running game keeps them)
+  // clips on every screen: the phone loads the same clip, by id only
+  await host.click('[data-action="setup"]');
+  await host.until(`!!document.querySelector('.setup')`);
+  await host.click('[data-action="music"][data-id="preview"]');
+  await host.ev(`performance.clearResourceTimings(); performance.setResourceTimingBufferSize(2000)`);
+  await phone.ev(`performance.clearResourceTimings(); performance.setResourceTimingBufferSize(2000)`);
+  await host.click('[data-action="start"]');
+  await host.cdp('Page.bringToFront'); // Chrome holds back media loading in background tabs
+  const hostClip = await host.until(`performance.getEntriesByType('resource').some((e) => e.name.includes('/api/preview/'))`);
+  check('clips: host plays a clip', hostClip, hostClip ? '' : await host.ev(`JSON.stringify({ r: performance.getEntriesByType('resource').map((e) => e.name.replace(location.origin, '')).slice(-8), sound: localStorage.getItem('nd.sound'), phase: JSON.parse(localStorage.getItem('nd.game'))?.phase })`));
+  const clip = await host.ev(`JSON.parse(localStorage.getItem('nd.game')).turn.card.pv`);
+  await phone.cdp('Page.bringToFront');
+  check('clips: phone loads the same clip', await phone.until(`performance.getEntriesByType('resource').some((e) => e.name.endsWith('/api/preview/${clip}'))`));
+  check('clips: phone has a sound switch', await phone.ev(`!!document.querySelector('[data-action="sound"]')`));
+
+  // end game: phones go back to the lobby
+  await host.click('[data-action="endGame"]');
+  check('end game: phone back in the lobby', await phone.until(`!!document.querySelector('.lobby') && !document.querySelector('.game')`));
+  await host.click('[data-action="start"]');
+  check('new game reaches the phone', await phone.until(`!!document.querySelector('.game.is-guest')`));
+
+  // leaving mid-game: out of the setup AND the running game
   await phone.ev(`window.confirm = () => true`);
   await phone.click('[data-action="leave"]');
   check('phone is back on its own setup', await phone.until(`!!document.querySelector('.setup') && location.pathname === '/'`));
   check('host drops the player', await host.until(`JSON.parse(localStorage.getItem('nd.setup')).players.length === 1`));
+  check('host game drops the player too', await host.until(`JSON.parse(localStorage.getItem('nd.game')).players.length === 1`));
   check('no page errors', host.errors.length + phone.errors.length === 0, [...host.errors, ...phone.errors].join(' | ').slice(0, 300));
 } catch (e) {
   check('run', false, e.stack);
