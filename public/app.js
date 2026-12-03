@@ -135,7 +135,7 @@ async function previewFor(song) {
   if (r.status === 404) return null;
   const d = await r.json().catch(() => ({}));
   if (!r.ok) throw new Error(d.error || `HTTP ${r.status}`);
-  return d.id;
+  return { id: d.id, img: d.img || '' };
 }
 
 // Make this screen play what `st` says, in step with the server clock.
@@ -228,9 +228,9 @@ async function resolveSong(song) {
     if (!c) return null;
     const miss = cache['pv:' + song.k];
     if (miss && Date.now() - miss < 2 * 864e5) return null;
-    const id = await previewFor(c);
-    if (!id) { cache['pv:' + song.k] = Date.now(); saveCache(); return null; }
-    return { ...c, pv: id };
+    const found = await previewFor(c);
+    if (!found) { cache['pv:' + song.k] = Date.now(); saveCache(); return null; }
+    return { ...c, pv: found.id, img: c.img || found.img };
   }
   if (song.uri) return spotifyCheck(song);
   if (cache[song.k]?.uri) return { ...song, ...cache[song.k] };
@@ -1413,8 +1413,9 @@ const revealKey = () => (game?.turn?.card ? `rv:${game.songNo || 0}:${game.curre
 const revealSettled = () => game?.phase !== 'reveal' || !!game.turn?.result?.bought || since(revealKey()) >= REVEAL_HOLD;
 
 function bigCard(c, key, stamp = '') {
-  return `<div class="big-card" style="--cc:${yearColor(c.y)}">
-    <span class="cyear">${c.y}</span>
+  const art = c.img ? `<span class="cart" style="background-image:url('${esc(c.img)}');${key ? at(key, 1000) : ''}" aria-hidden="true"></span>` : '';
+  return `<div class="big-card ${art ? 'has-art' : ''}" style="--cc:${yearColor(c.y)}">
+    ${art}<span class="cyear">${c.y}</span>
     <span class="ctitle">${esc(c.t)}</span>
     <span class="cartist">${esc(c.a)}</span>
     ${stamp}

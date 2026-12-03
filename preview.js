@@ -1,7 +1,7 @@
 // Song previews for "music on every screen": 30-second clips from Deezer (iTunes as a fallback), looked up and
 // downloaded by the server, then served under an opaque id. Phones only ever see the id, never the song.
 //
-//   POST /api/preview  {a, t}   → {id, dur, src}   (404 when neither service has the song)
+//   POST /api/preview  {a, t}   → {id, src, img}   (img = album cover URL, shown at the reveal)   (404 when neither service has the song)
 //   GET  /api/preview/ID        → the audio (Range requests supported, iOS needs them)
 //
 // Everything lives in memory (about 0.5 MB per clip, capped). After a server restart an id is unknown again (404);
@@ -15,7 +15,7 @@ const MAX_CLIP = 4 * 1024 * 1024;
 const LOOKUPS_PER_HOUR = 900;
 const offline = () => process.env.PREVIEW_OFFLINE === '1';
 
-const clips = new Map(); // id → { buf, type, src, at }
+const clips = new Map(); // id → { buf, type, src, img, at }
 const misses = new Map(); // id → time of a failed lookup
 const lookups = new Map(); // ip → [timestamps]
 const pending = new Map(); // id → promise (two hosts asking for the same song at once)
@@ -53,7 +53,10 @@ async function download(url) {
 }
 
 // Search results → the shape bestMatch() knows (it was written for Spotify tracks).
-const asTrack = (name, artist, url, album = '') => ({ uri: url, name, artists: [{ name: artist }], album: { name: album, release_date: '' } });
+const asTrack = (name, artist, url, album = '', img = '') => ({ uri: url, name, artists: [{ name: artist }], album: { name: album, release_date: '', images: img ? [{ url: img }] : [] } });
+const hit = (m) => m && { url: m.uri, img: m.album.images[0]?.url || '' };
+// Only plain https cover links go to the browser.
+const safeImg = (u) => (/^https:\/\/[\w.-]+\/[\w./%-]+$/.test(u || '') ? u : '');
 
 async function fromDeezer(a, t) {
   const first = a.split(/,| feat\.? | & /i)[0];
@@ -63,9 +66,9 @@ async function fromDeezer(a, t) {
   ];
   for (const url of urls) {
     const d = await getJson(url);
-    const tracks = (d.data || []).filter((x) => x.preview).map((x) => asTrack(x.title, x.artist?.name || '', x.preview, x.album?.title));
+    const tracks = (d.data || []).filter((x) => x.preview).map((x) => asTrack(x.title, x.artist?.name || '', x.preview, x.album?.title, x.album?.cover_xl || x.album?.cover_big || ''));
     const m = bestMatch({ a, t, y: 0 }, tracks);
-    if (m) return m.uri;
+    if (m) return hit(m);
   }
   return null;
 }
@@ -73,8 +76,8 @@ async function fromDeezer(a, t) {
 async function fromItunes(a, t) {
   const first = a.split(/,| feat\.? | & /i)[0];
   const d = await getJson(`https://itunes.apple.com/search?entity=song&limit=15&country=SE&term=${encodeURIComponent(`${q(first)} ${q(t)}`)}`);
-  const tracks = (d.results || []).filter((x) => x.previewUrl).map((x) => asTrack(x.trackName, x.artistName, x.previewUrl, x.collectionName));
-  return bestMatch({ a, t, y: 0 }, tracks)?.uri || null;
+  const tracks = (d.results || []).filter((x) => x.previewUrl).map((x) => asTrack(x.trackName, x.artistName, x.previewUrl, x.collectionName, String(x.artworkUrl100 || '').replace(/\/\d+x\d+bb\./, '/600x600bb.')));
+  return hit(bestMatch({ a, t, y: 0 }, tracks)) || null;
 }
 
 // A 3-second tone as a WAV file (offline/test mode).
@@ -99,8 +102,8 @@ async function lookup(a, t) {
     else {
       for (const [src, find] of [['deezer', fromDeezer], ['itunes', fromItunes]]) {
         try {
-          const url = await find(a, t);
-          if (url) { clip = { ...(await download(url)), src }; break; }
+          const found = await find(a, t);
+          if (found) { clip = { ...(await download(found.url)), src, img: safeImg(found.img) }; break; }
         } catch { /* try the next service */ }
       }
     }
@@ -163,7 +166,7 @@ export async function handlePreview(req, res, url) {
       }
       const { id, clip } = await lookup(a, t);
       if (!clip) return json(res, 404, { error: 'no preview', now: Date.now() });
-      return json(res, 200, { id, src: clip.src, now: Date.now() });
+      return json(res, 200, { id, src: clip.src, img: clip.img || '', now: Date.now() });
     }
     if (parts.length === 3 && (req.method === 'GET' || req.method === 'HEAD')) {
       const clip = clips.get(parts[2]);

@@ -243,6 +243,18 @@ footer { margin-top: 30px; color: var(--dim); font-size: 12.5px; text-align: cen
 .big-card .cyear { font: 700 clamp(64px, 8vw, 104px)/.95 var(--serif); letter-spacing: -.03em; margin-top: 6px; }
 .big-card .ctitle { font: 650 24px/1.15 var(--sans); }
 .big-card .cartist { color: #5c5047; font-size: 18px; }
+/* album cover: lands on the card right after the year shows */
+.big-card.has-art { grid-template-columns: minmax(0, 1fr) auto; column-gap: 20px; }
+.big-card.has-art > :not(.cart, .cover, .stamp) { grid-column: 1; }
+.big-card .cart {
+  grid-column: 2; grid-row: 1 / span 3; align-self: center; margin-top: 8px;
+  width: clamp(104px, 11vw, 150px); aspect-ratio: 1; border-radius: 6px;
+  background: #1a1613 center / cover no-repeat;
+  box-shadow: 0 14px 26px -12px rgba(0,0,0,.65), 0 0 0 1px rgba(0,0,0,.12);
+  animation: art-in .55s cubic-bezier(.2,.9,.25,1.15) both;
+}
+.big-card.has-art .stamp { top: auto; bottom: 16px; }
+@keyframes art-in { from { opacity: 0; transform: translateY(14px) rotate(4deg) scale(.82); } }
 @keyframes flip { from { transform: perspective(900px) rotateY(80deg); opacity: .3; } }
 .verdict-line { font: 600 22px/1.2 var(--serif); margin: 0 0 14px; }
 .good { color: var(--good); }
@@ -583,6 +595,7 @@ button.buzz:active:not(:disabled) { transform: scale(.96); }
 }
 @media (prefers-reduced-motion: reduce) {
   .big-card .cover, .flash { display: none; }
+  .big-card .cart { animation: none; }
   .after, .stamp, .sbadge { animation-duration: .01s; }
 }
 
