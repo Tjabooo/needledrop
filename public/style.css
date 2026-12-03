@@ -603,3 +603,6 @@ button.buzz:active:not(:disabled) { transform: scale(.96); }
 .recap-line .rc-label { font: 700 10.5px/1 var(--sans); letter-spacing: .14em; text-transform: uppercase; color: var(--dim); margin-right: 4px; }
 .game.two-tl .deck { width: clamp(180px, 18vw, 240px); }
 .game.two-tl .stage { padding-block: 14px; }
+
+.music .inline { margin: 12px 0; }
+.music .hint + .hint { margin-top: 8px; }
