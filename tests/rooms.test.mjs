@@ -147,3 +147,36 @@ test('a host can bring a room back after a server restart', async () => {
   assert.equal((await post('/api/rooms', { restore: { ...restore, hostKey: 'd'.repeat(32) } })).status, 409);
   await post('/api/rooms/BCDF/close', { key: 'a'.repeat(32) });
 });
+
+test('shared sound goes from the host to listening members only', async () => {
+  const { data: r } = await post('/api/rooms', {});
+  const { data: m } = await post(`/api/rooms/${r.code}/join`, { name: 'Anna' });
+  const url = (c) => `${base}/api/rooms/${r.code}/sound?codec=${c}`;
+  const send = (key, c, bytes) => fetch(url(c), { method: 'POST', headers: { 'X-Room-Key': key }, body: new Uint8Array(bytes) });
+  assert.equal((await fetch(url('opus'))).status, 403);
+  assert.equal((await fetch(url('opus'), { headers: { 'X-Room-Key': r.hostKey } })).status, 403);
+  assert.equal((await send(m.key, 'opus', [0, 1, 9])).status, 403);
+  assert.equal((await (await send(r.hostKey, 'opus', [0, 1, 9])).json()).pcm, false);
+  const res = await fetch(url('pcm'), { headers: { 'X-Room-Key': m.key } });
+  assert.equal(res.status, 200);
+  const rd = res.body.getReader();
+  assert.equal((await (await send(r.hostKey, 'opus', [0, 1, 7])).json()).pcm, true); // other format: not for this listener
+  await send(r.hostKey, 'pcm', [0, 2, 1, 2]);
+  assert.deepEqual([...(await rd.read()).value], [0, 2, 1, 2]);
+  await post(`/api/rooms/${r.code}/kick`, { key: r.hostKey, pid: m.pid });
+  assert.equal((await rd.read()).done, true);
+  assert.equal((await fetch(url('pcm'), { headers: { 'X-Room-Key': m.key } })).status, 403);
+  await post(`/api/rooms/${r.code}/close`, { key: r.hostKey });
+});
+
+test('sound records survive any split', async () => {
+  const { packRecords, recordReader } = await import('../public/live.js');
+  const packets = [new Uint8Array([1]), new Uint8Array(300).fill(7), new Uint8Array([2, 3])];
+  const bytes = packRecords(packets);
+  for (const step of [1, 2, 7, bytes.length]) {
+    const got = [];
+    const feed = recordReader((p) => got.push(p));
+    for (let i = 0; i < bytes.length; i += step) feed(bytes.slice(i, i + step));
+    assert.deepEqual(got, packets);
+  }
+});

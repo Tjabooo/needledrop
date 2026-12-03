@@ -3,6 +3,7 @@ import { Spotify } from './spotify.js';
 import { t, lang, pickLang, followLang, poss, decade } from './i18n.js';
 import { qrSvg } from './qr.js';
 import { RoomLink, createRoom, joinRoom } from './room.js';
+import { LiveSender, LiveListener, canShare } from './live.js';
 
 const $app = document.getElementById('app');
 const store = {
@@ -115,7 +116,46 @@ const serverNow = () => Date.now() + clockOffset;
 let soundOn = store.get('nd.sound', true); // this screen plays the previews
 let soundBlocked = false; // the browser refused to start sound without a tap
 const usePreview = () => role !== 'guest' && setup.music === 'preview';
-const roomMusic = () => (role === 'guest' ? remote?.music : setup.music) || 'spotify';
+const roomMusic = () => (role === 'guest' ? (remote?.live ? 'live' : remote?.music) : setup.music) || 'spotify';
+
+// ---------- shared sound: full songs from the host's tab on every screen ----------
+
+let sender = null; // host: the running LiveSender
+let listener = null; // guest: the running LiveListener
+
+async function toggleShare() {
+  if (sender) { stopShare(); render(); return; }
+  if (role !== 'host' || !link) { toast(t('Open a room first.')); return; }
+  if (!canShare()) { toast(t('This browser can\'t share sound. Host from Chrome or Edge on a computer.')); return; }
+  const s = new LiveSender(hostRoom.code, hostRoom.hostKey, () => { if (sender === s) { sender = null; toast(t('The sound is no longer shared.')); render(); } });
+  try {
+    await s.start();
+    if (role !== 'host') { s.stop(true); return; } // the room closed while the browser was asking
+    sender = s;
+  } catch (e) {
+    if (e.message === 'nosound') toast(t('No sound was shared. Pick this tab and leave "Also share tab audio" on.'));
+    else if (e.name !== 'NotAllowedError') toast(e.message || String(e));
+  }
+  render();
+}
+
+function stopShare() {
+  const s = sender;
+  sender = null;
+  s?.stop(true);
+}
+
+// Guest: listen while the host shares and this screen's sound is on.
+function applyLive() {
+  const want = role === 'guest' && !!remote?.live && soundOn && !!guestSeat;
+  if (want && !listener) {
+    listener = new LiveListener(guestSeat.code, guestSeat.key, (blocked) => { if (blocked !== soundBlocked) { soundBlocked = blocked; render(); } });
+  } else if (!want && listener) {
+    listener.stop();
+    listener = null;
+    soundBlocked = false;
+  }
+}
 
 async function syncClock() {
   let best = null;
@@ -180,7 +220,7 @@ function unlockAudio() {
   audioEl.src = 'data:audio/wav;base64,UklGRiQAAABXQVZFZm10IBAAAAABAAEAQB8AAEAfAAABAAgAZGF0YQAAAAA=';
   audioEl.play().then(() => { audioEl.pause(); applyAudio(); }).catch(() => {});
 }
-document.addEventListener('pointerdown', () => { if (roomMusic() === 'preview' && audioEl.paused) unlockAudio(); }, { capture: true });
+document.addEventListener('pointerdown', () => { listener?.resume(); if (roomMusic() === 'preview' && audioEl.paused) unlockAudio(); }, { capture: true });
 
 function previewPlay(card, pos = 0) {
   if (!card.pv) { toast(t('No preview for this song. Skip it.')); return false; }
@@ -848,7 +888,7 @@ function roomState() {
     settings: { target: s.target, startTokens: s.startTokens, challenges: s.challenges, nameBonus: s.nameBonus, equalTurns: s.equalTurns, mode: s.mode, war: s.war, pushLuck: s.pushLuck },
     packs: setup.packs.filter((p) => !p.off).map(({ songs, ...p }) => p),
     game: g, playing: !!ui.playing, busy: !!(ui.busy && game), lang, sprint: { on: sprint.on, gap: sprint.gap },
-    music: setup.music, audio: usePreview() && game && preview.id ? { ...preview } : null,
+    music: setup.music, live: !!sender && !usePreview(), audio: usePreview() && game && preview.id ? { ...preview } : null,
   };
 }
 
@@ -861,6 +901,7 @@ function syncRoom() {
 }
 
 function forgetRoom() {
+  stopShare();
   link?.close();
   link = null;
   hostRoom = null;
@@ -906,6 +947,9 @@ async function joinGo() {
 }
 
 function connectGuest() {
+  stopShare();
+  listener?.stop();
+  listener = null;
   role = 'guest';
   remote = null;
   game = null;
@@ -956,6 +1000,7 @@ function onGuestEvent(ev) {
       const before = remote?.game;
       remote = ev.state || null;
       applyAudio(remote?.music === 'preview' ? remote.audio : null);
+      applyLive();
       game = remote?.game || null;
       if (followLang(remote?.lang)) document.title = t(TITLE);
       ui.playing = !!remote?.playing;
@@ -986,6 +1031,8 @@ function onGuestEvent(ev) {
 
 function endGuest(msg) {
   applyAudio(null);
+  listener?.stop();
+  listener = null;
   link?.close();
   link = null;
   guestSeat = null;
@@ -1036,7 +1083,7 @@ function render() {
   const kept = {};
   for (const el of $app.querySelectorAll('input[data-keep]')) kept[el.dataset.keep] = el.value;
   const focus = document.activeElement?.dataset?.keep;
-  const soundNote = roomMusic() === 'preview' && soundOn && soundBlocked && (role === 'guest' || ui.view === 'game')
+  const soundNote = ['preview', 'live'].includes(roomMusic()) && soundOn && soundBlocked && (role === 'guest' || ui.view === 'game')
     ? `<button class="soundnote" data-action="soundUnblock">🔊 ${t('Tap to hear the music on this screen')}</button>` : '';
   $app.innerHTML = html + renderModal() + soundNote + (ui.toast ? `<div class="toast" role="status">${esc(ui.toast)}</div>` : '') +
     (busy ? `<div class="busy"><div class="busy-disc"></div><p>${esc(busy)}</p></div>` : '');
@@ -1128,7 +1175,7 @@ function renderLobby() {
     <main class="lobby">
       <p class="eyebrow" style="--pc:${color}">${t("You're in")}</p>
       <h1 class="who" style="--pc:${color}">${esc(me?.name || guestSeat.name)}</h1>
-      <p class="lead">${remote.music === 'preview' ? t('Waiting for the host to start the game. The music plays on this screen too: turn the volume up.') : t('Waiting for the host to start the game. Songs play from the host; you place your own cards here.')}</p>
+      <p class="lead">${['preview', 'live'].includes(roomMusic()) ? t('Waiting for the host to start the game. The music plays on this screen too: turn the volume up.') : t('Waiting for the host to start the game. Songs play from the host; you place your own cards here.')}</p>
       <section class="panel">
         <h2>${t('Players')}</h2>
         <div class="roster">${remote.players.map((p) => `<span class="pchip ${p.remote === guestSeat.pid ? 'me' : ''}" style="--pc:${p.color}">${esc(p.name || t('Unnamed'))}${p.remote ? ' <i class="ph" title="' + t('on a phone') + '">📱</i>' : ''}</span>`).join('')}</div>
@@ -1172,7 +1219,8 @@ function musicPanel() {
     <div class="modes two" role="radiogroup">${opt('spotify', 'Spotify on this screen')}${opt('preview', 'Clips on every screen')}</div>
     <p class="hint">${m === 'preview'
       ? t('30-second clips play on every phone and computer in the room at the same time, this one too. No Spotify needed: made for playing over Discord.')
-      : t('Full songs from Spotify Premium, on this device only. Playing over Discord? Pick clips on every screen instead of sharing your screen.')}</p>
+      : t('Full songs from Spotify Premium, on this device. Playing with people elsewhere? Share the sound with the room.')}</p>
+    ${sharePanel()}
   </section>`;
 }
 
@@ -1508,7 +1556,7 @@ function gameMenu() {
       <button class="btn ghost small" data-action="timelines" title="${tr("Everyone's timelines")}">${tr('Timelines')}</button>${langSwitch()}
       <button class="btn ghost small" data-action="leave">${tr('Leave')}</button></div>`;
   }
-  return `<div class="gmenu">${roomChip()}${soundChip()}
+  return `<div class="gmenu">${roomChip()}${shareChip()}${soundChip()}
     <button class="btn ghost small" data-action="timelines" title="${tr("Everyone's timelines")}">${tr('Timelines')}</button>
     <button class="btn ghost small" data-action="undo" ${undoStack.length ? '' : 'disabled'} title="${tr('Undo (U)')}">${tr('Undo')}</button>
     <button class="btn ghost small" data-action="setup">${tr('Setup')}</button>
@@ -1516,9 +1564,26 @@ function gameMenu() {
   </div>`;
 }
 
+// Host: share the sound of this tab with the room (also reachable mid-game, a reload stops it).
+function shareChip() {
+  if (role !== 'host' || setup.music !== 'spotify') return '';
+  return `<button class="btn ghost small soundchip ${sender ? 'on' : ''}" data-action="shareSound" aria-pressed="${!!sender}">${sender ? tr('Stop sharing sound') : tr('Share sound')}</button>`;
+}
+
+function sharePanel() {
+  if (setup.music !== 'spotify') return '';
+  const how = role !== 'host' ? t('Open a room first, then you can share the sound with everyone in it.')
+    : !canShare() ? t('This browser can\'t share sound. Host from Chrome or Edge on a computer.')
+      : t('Pick this tab and leave "Also share tab audio" on. Spotify has to play on "This browser".');
+  return `<div class="inline"><button class="btn ${sender ? '' : 'ghost'} small" data-action="shareSound" ${role === 'host' && canShare() ? '' : 'disabled'}>${sender ? t('Stop sharing sound') : t('Share sound with the room')}</button></div>
+    <p class="hint">${esc(how)}</p>
+    ${sender && setup.device !== 'browser' ? `<p class="warn">${esc(t('Spotify plays on another device, so the room hears nothing. Choose "This browser" under Play on.'))}</p>` : ''}
+    <p class="hint">${t('Spotify does not allow passing its music on. The account at risk is the host\'s, so keep it among friends.')}</p>`;
+}
+
 // Previews on every screen: this screen's own speaker switch.
 function soundChip() {
-  if (roomMusic() !== 'preview') return '';
+  if (!['preview', 'live'].includes(roomMusic())) return '';
   return `<button class="btn ghost small soundchip ${soundOn ? 'on' : ''}" data-action="sound" title="${soundOn ? tr('Mute the music on this screen') : tr('Play the music on this screen')}" aria-pressed="${soundOn}">${soundOn ? '🔊' : '🔇'}</button>`;
 }
 
@@ -2139,13 +2204,15 @@ $app.addEventListener('click', async (e) => {
       if (game && game.phase !== 'over' && !confirm(t('End this game? Everyone goes back to the lobby and it can\'t be resumed.'))) return;
       return endGame();
     case 'push': return doPush();
-    case 'music': if (id === 'spotify' || id === 'preview') { setup.music = id; saveSetup(); render(); } return;
+    case 'music': if (id === 'spotify' || id === 'preview') { if (id === 'preview') stopShare(); setup.music = id; saveSetup(); render(); } return;
     case 'sound':
       soundOn = !soundOn;
       store.set('nd.sound', soundOn);
       if (soundOn) { soundBlocked = false; unlockAudio(); } else applyAudio();
+      applyLive();
       render(); return;
-    case 'soundUnblock': soundBlocked = false; unlockAudio(); render(); return;
+    case 'shareSound': return toggleShare();
+    case 'soundUnblock': soundBlocked = false; if (listener) listener.resume(); else unlockAudio(); render(); return;
     case 'again': await stopMusic(); return startGame();
     case 'draw': sp?.activate(); return beginTurn();
     case 'play': return togglePlay();

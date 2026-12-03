@@ -12,6 +12,7 @@ Made for mixed-age game nights: each player can get songs from the years they gr
 
 - **One device, whole table.** Pass-and-play on a laptop: big type, keyboard shortcuts, no phones or cards needed.
 - **Music on every screen.** Pick *Clips on every screen* and a 30-second preview of each song plays on every phone and computer in the room at the same time, synced to the server clock. No Spotify account needed, made for game nights over Discord (no screen sharing). Or keep *Spotify on this screen* for full songs.
+- **Share the sound.** With *Spotify on this screen* and a room open, the host (Chrome or Edge) can share the tab's sound: everyone in the room hears the full song about a second later. The server only passes it on and keeps nothing. Spotify's terms don't allow passing its music on; that risk is the host's account.
 - **Or everyone on their own phone.** The host opens a room; the others scan the QR code (or type the four-letter code) and each gets their own screen: their timeline, their turn, their challenges. The host's device runs the game, plays the music and controls the settings. Players at the laptop and players on phones can mix.
 - **Plays through Spotify.** In the browser itself (Web Playback SDK), or on any Spotify app on the network (Spotify Connect). Nothing on screen gives the song away until the reveal.
 - **Song packs in two clicks.** Pick one or more genres and decades: *Metal + Hard rock · '70s–'90s*, *Swedish · 2010s*, *Everything · '80s–2000s*.

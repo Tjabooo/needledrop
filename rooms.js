@@ -12,6 +12,8 @@
 //   POST /api/rooms/CODE/leave       {key}                 member leaves
 //   POST /api/rooms/CODE/kick        {key, pid}            host removes a member
 //   POST /api/rooms/CODE/close       {key}                 host closes the room
+//   POST /api/rooms/CODE/sound?codec=opus|pcm   host sends sound (bytes, X-Room-Key header; see public/live.js) → {pcm}
+//   GET  /api/rooms/CODE/sound?codec=opus|pcm   a member listens (endless response, X-Room-Key header)
 import { randomBytes, timingSafeEqual } from 'node:crypto';
 
 const ALPHABET = 'BCDFGHJKLMNPQRSTVWXZ'; // no vowels: codes never spell words
@@ -20,6 +22,7 @@ const MAX_MEMBERS = 16;
 const IDLE_MS = 12 * 3600e3;
 const HEARTBEAT_MS = 20e3;
 const MAX_BODY = 512 * 1024;
+const MAX_LISTENER_LAG = 512 * 1024; // bytes waiting for one slow listener before sound is skipped for it
 const CREATES_PER_HOUR = 30;
 
 const rooms = new Map();
@@ -43,7 +46,7 @@ function newCode() {
 }
 
 function makeRoom(code, hostKey) {
-  const room = { code, hostKey, touched: Date.now(), state: null, members: new Map(), hostStreams: new Set(), memberStreams: new Map() };
+  const room = { code, hostKey, touched: Date.now(), state: null, members: new Map(), hostStreams: new Set(), memberStreams: new Map(), sound: new Set() };
   rooms.set(code, room);
   return room;
 }
@@ -62,7 +65,36 @@ function memberByKey(room, key) {
   return null;
 }
 
+// Sound: passed straight on to whoever listens, never kept.
+const soundCodec = (url) => (url.searchParams.get('codec') === 'pcm' ? 'pcm' : 'opus');
+
+async function soundIn(req, res, room, url) {
+  const chunks = [];
+  let size = 0;
+  for await (const c of req) { size += c.length; if (size > MAX_BODY) throw Object.assign(new Error('too big'), { status: 413 }); chunks.push(c); }
+  const body = Buffer.concat(chunks);
+  const codec = soundCodec(url);
+  room.touched = Date.now();
+  if (body.length) for (const l of room.sound) if (l.codec === codec && l.res.writableLength < MAX_LISTENER_LAG) l.res.write(body);
+  json(res, 200, { ok: true, pcm: [...room.sound].some((l) => l.codec === 'pcm') });
+}
+
+function soundOut(req, res, room, member, url) {
+  dropSound(room, member.pid); // one listener per player: a reconnect replaces the old one
+  const l = { pid: member.pid, codec: soundCodec(url), res };
+  room.sound.add(l);
+  res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
+  res.flushHeaders();
+  const beat = setInterval(() => res.write(Buffer.from([0, 0])), HEARTBEAT_MS); // an empty record
+  res.on('close', () => { clearInterval(beat); room.sound.delete(l); });
+}
+
+function dropSound(room, pid) {
+  for (const l of [...room.sound]) if (pid === undefined || l.pid === pid) { room.sound.delete(l); l.res.end(); }
+}
+
 function dropMemberStreams(room, pid, obj) {
+  dropSound(room, pid);
   const s = room.memberStreams.get(pid);
   if (!s) return;
   for (const res of s) { res.write(frame(obj)); res.end(); }
@@ -70,6 +102,7 @@ function dropMemberStreams(room, pid, obj) {
 }
 
 function closeRoom(room) {
+  dropSound(room);
   toMembers(room, frame({ type: 'closed' }));
   for (const s of [room.hostStreams, ...room.memberStreams.values()]) for (const res of s) res.end();
   rooms.delete(room.code);
@@ -176,6 +209,19 @@ export async function handleRooms(req, res, url) {
     const room = isCode(code) ? rooms.get(code) : null;
     const action = parts[3] || '';
     if (!room) return json(res, 404, { error: 'No room with that code.' }), true;
+
+    if (action === 'sound') {
+      const key = String(req.headers['x-room-key'] || '');
+      if (req.method === 'POST') {
+        if (!sameKey(room.hostKey, key)) return json(res, 403, { error: 'Only the host can do that.' }), true;
+        await soundIn(req, res, room, url);
+        return true;
+      }
+      const listener = req.method === 'GET' ? memberByKey(room, key) : null;
+      if (!listener) return json(res, 403, { error: 'Not in this room.' }), true;
+      soundOut(req, res, room, listener, url);
+      return true;
+    }
 
     if (req.method === 'GET') {
       const key = url.searchParams.get('key') || '';

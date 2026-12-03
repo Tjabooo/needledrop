@@ -4,6 +4,7 @@ All notable changes to this project are listed here ([Keep a Changelog](https://
 
 ## [Unreleased]
 
+- Share the sound: the host can share the tab's sound with the room, so everyone hears full songs. Needs Chrome or Edge on the host; listeners need nothing.
 - Clips on every screen: 30-second previews (Deezer, iTunes fallback) play on every phone and computer in a room at once, synced to the server clock. No Spotify needed. Each screen has its own sound switch.
 - Push your luck (optional rule): after a right card, stop and keep this turn's cards, or keep drawing and risk them all.
 - Clearer reveals: the card turns over before the verdict, a steal gets a "Stolen!" banner, a stamp, a flash and the thief's timeline, score chips show +1 / −n, and a "last song" recap sits on the next screen. Room games pause on "Up next" until the next player starts their song.
