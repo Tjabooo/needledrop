@@ -462,6 +462,7 @@ function undo() {
   if (!prev) { toast(t('Nothing to undo')); return; }
   game = JSON.parse(prev);
   ui.challenger = null;
+  if (game.turn) { delete game.turn.decideBy; delete game.turn.picking; } // a fresh 10 s, not an instant time-out
   stopSprint();
   saveGame();
   toast(t('Undone'));
@@ -838,6 +839,7 @@ function onRemoteAct(pid, m) {
       }
       return;
     }
+    case 'picking': if (!active && game.phase === 'challenge') { pickingStarted(p.id); render(); } return;
     case 'unchallenge': if (game.phase === 'challenge') act(() => G.removeChallenge(game, p.id)); return;
     case 'pass': if (!active && game.phase === 'challenge') { act(() => G.passChallenge(game, p.id)); autoReveal(); } return;
     case 'lock': if (active && game.phase === 'listen') { act(() => G.lockIn(game)); autoReveal(); } return;
@@ -992,6 +994,42 @@ function autoReveal() {
   render();
 }
 
+// Room games: the challenge question has a 10 s clock (host keeps it). Whoever hasn't answered by then lets it ride.
+let decideTimer = 0;
+function armDecide() {
+  clearTimeout(decideTimer);
+  if (role === 'guest' || !game || game.phase !== 'challenge' || !roomGame() || !G.pendingChallengers(game).length) return;
+  if (G.startDecide(game, serverNow())) saveGame();
+  decideTimer = setTimeout(decideTimeout, Math.max(0, game.turn.decideBy - serverNow()) + 30);
+}
+function decideTimeout() {
+  if (!game || game.phase !== 'challenge') return;
+  if (serverNow() < game.turn.decideBy) { armDecide(); return; }
+  if (!G.pendingChallengers(game).length) return;
+  act(() => G.timeoutChallenges(game, serverNow()));
+  autoReveal();
+}
+// Host pressed Challenge for a player at the table (phones send 'picking'): fresh 10 s to pick the gap.
+function pickingStarted(pid) {
+  if (role !== 'guest' && game && roomGame() && G.extendDecide(game, pid, serverNow())) saveGame();
+}
+
+// The countdown on screen: a draining bar (pure CSS) and a seconds number this ticker keeps current.
+let clockTick = 0;
+const secsLeft = (until) => Math.max(0, Math.ceil((until - serverNow()) / 1000));
+function decideClock(label) {
+  const until = game?.turn?.decideBy;
+  if (!until) return '';
+  const left = Math.max(0, Math.min(G.DECIDE_MS, until - serverNow()));
+  return `<div class="decide-clock" data-until="${until}"><i style="animation-duration:${G.DECIDE_MS}ms;animation-delay:${left - G.DECIDE_MS}ms"></i>
+    <span>${t(label, { n: `<b class="left">${secsLeft(until)}</b>` })}</span></div>`;
+}
+function tickClocks() {
+  const els = $app.querySelectorAll('[data-until]');
+  if (!els.length) { clearInterval(clockTick); clockTick = 0; return; }
+  for (const el of els) { const b = el.querySelector('.left'); if (b) b.textContent = secsLeft(+el.dataset.until); }
+}
+
 function onGuestEvent(ev) {
   switch (ev.type) {
     case 'hello': room.hostOnline = !!ev.host; break;
@@ -1075,6 +1113,7 @@ function sendAct(a, extra = {}) {
 // ---------- rendering ----------
 
 function render() {
+  armDecide();
   let html;
   if (ui.view === 'join') html = renderJoin();
   else if (role === 'guest') html = remote?.game ? renderGame() : renderLobby();
@@ -1095,6 +1134,7 @@ function render() {
     if (!tl || tl.scrollWidth <= tl.clientWidth) continue;
     tl.scrollTo({ left: sel.offsetLeft - tl.offsetLeft - tl.clientWidth / 2 + sel.offsetWidth / 2, behavior: 'smooth' });
   }
+  if (!clockTick && $app.querySelector('[data-until]')) clockTick = setInterval(tickClocks, 250);
   syncRoom();
 }
 
@@ -1678,10 +1718,10 @@ function renderGame() {
       <div class="stage-side">
         <p class="eyebrow" style="--pc:${p.color}">${tr('Challenge?')}</p>
         ${picker ? `<h1>${tr('Pick a gap')}</h1><p class="lead">${tr('{name}: tap the gap on {poss} timeline where you think the song goes.', { name: `<b style="color:${picker.color}">${esc(picker.name)}</b>`, poss: esc(poss(p.name)) })}</p>
-          <div class="inline"><button class="btn ghost" data-action="chBack">${tr('Back')}</button></div>`
+          <div class="inline"><button class="btn ghost" data-action="chBack">${tr('Back')}</button></div>${decideClock('{n} s left to pick')}`
         : `<h1>${guest && me === p.id ? tr('Locked in') : tr('{name} locked in', { name: esc(p.name) })}</h1>
           <div class="challengers">${status}</div>
-          ${pending.length ? waiting(tr('Waiting for {names} to decide…', { names: names(pending) })) : ''}`}
+          ${pending.length ? waiting(tr('Waiting for {names} to decide…', { names: names(pending) })) + decideClock('Revealing in {n} s') : ''}`}
       </div>
     </div>`;
   } else if (game.phase === 'challenge') {
@@ -1775,6 +1815,7 @@ function renderGame() {
       ask = `<div class="decide-bg"><div class="modal decide" style="--pc:${q.color}" role="dialog" aria-modal="true">
         <p class="eyebrow" style="--pc:${q.color}">${guest ? tr('Your call') : tr('{name}, your call', { name: esc(q.name) })}</p>
         <h2>${tr('Challenge {poss} pick?', { poss: esc(poss(p.name)) })}</h2>
+        ${decideClock('No answer in {n} s = let it ride')}
         ${away ? `<p class="hint">${tr("{poss} phone isn't connected, so answer here.", { poss: esc(poss(q.name)) })}</p>` : ''}
         <div class="tl-wrap" style="--pc:${p.color}">${timelineHtml(p, 'watch')}</div>
         <p class="hint">${tr('Spend a token and pick a different gap. If {name} is wrong and you are right, the card is yours.', { name: esc(p.name) })} ${coins(q.tokens, 0)}</p>
@@ -2071,7 +2112,7 @@ $app.addEventListener('click', async (e) => {
   }
   if (role === 'guest' && game && ['draw', 'play', 'replay', 'skip', 'buy', 'lock', 'reveal', 'named', 'next', 'push', 'slot', 'challenger', 'chYes', 'chPass', 'chBack'].includes(a)) {
     const me = myPlayerId();
-    if (a === 'chYes') { if (id === me && game.phase === 'challenge') { ui.challenger = me; render(); } return; }
+    if (a === 'chYes') { if (id === me && game.phase === 'challenge') { ui.challenger = me; render(); sendAct('picking'); } return; }
     if (a === 'chBack') { ui.challenger = null; render(); return; }
     if (a === 'chPass') { if (id === me && game.phase === 'challenge') { game.turn.passed = [...(game.turn.passed || []), me]; render(); sendAct('pass'); } return; }
     if (a === 'slot') {
@@ -2125,7 +2166,7 @@ $app.addEventListener('click', async (e) => {
     if (['challenger', 'chYes', 'chPass'].includes(a) && !mayAct(id)) return;
   }
   switch (a) {
-    case 'chYes': if (game?.phase === 'challenge') { ui.challenger = id; render(); } return;
+    case 'chYes': if (game?.phase === 'challenge') { ui.challenger = id; pickingStarted(id); render(); } return;
     case 'chBack': ui.challenger = null; render(); return;
     case 'chPass': act(() => G.passChallenge(game, id)); autoReveal(); return;
     case 'openRoom': return openRoom();

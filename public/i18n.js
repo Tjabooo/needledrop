@@ -356,6 +356,9 @@ const SV = {
   "{poss} phone isn't connected, so answer here.": '{poss} mobil är inte ansluten, så svara här.',
   'Challenge': 'Utmana',
   'Let it ride': 'Låt det stå',
+  'No answer in {n} s = let it ride': 'Inget svar inom {n} s = låt det stå',
+  'Revealing in {n} s': 'Avslöjas om {n} s',
+  '{n} s left to pick': '{n} s kvar att välja',
   // game modes: year auction, intro sprint, generation war
   'Game mode': 'Spelläge',
   'Classic': 'Klassiskt',

@@ -366,6 +366,33 @@ export function pendingChallengers(g) {
     && !(t.passed || []).includes(p.id) && !t.challengers.some((c) => c.player === p.id));
 }
 
+// Room games put a clock on the challenge question so nobody stalls the game by walking off. Times are server ms.
+export const DECIDE_MS = 10000;
+
+export function startDecide(g, now) {
+  if (g.phase !== 'challenge' || !g.turn || g.turn.decideBy) return false;
+  g.turn.decideBy = now + DECIDE_MS;
+  return true;
+}
+
+// Pressing Challenge gives that player a fresh 10 s to pick their gap (once per player per turn).
+export function extendDecide(g, playerId, now) {
+  const t = g.turn;
+  if (g.phase !== 'challenge' || !t?.decideBy || (t.picking || []).includes(playerId)) return false;
+  if (!pendingChallengers(g).some((p) => p.id === playerId)) return false;
+  t.picking = [...(t.picking || []), playerId];
+  t.decideBy = Math.max(t.decideBy, now + DECIDE_MS);
+  return true;
+}
+
+// Time's up: everyone who hasn't answered lets it ride.
+export function timeoutChallenges(g, now) {
+  if (g.phase !== 'challenge' || !g.turn?.decideBy || now < g.turn.decideBy) return false;
+  const late = pendingChallengers(g);
+  for (const p of late) passChallenge(g, p.id);
+  return late.length > 0;
+}
+
 export function removeChallenge(g, playerId) {
   if (g.phase !== 'challenge') return;
   const i = g.turn.challengers.findIndex((c) => c.player === playerId);

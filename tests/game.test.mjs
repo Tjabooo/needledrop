@@ -213,6 +213,28 @@ test('challenge decisions: everyone with a token must say yes or no', () => {
   assert.deepEqual(G.pendingChallengers(g), []);
 });
 
+test('challenge clock: 10 s to answer, then everyone left lets it ride', () => {
+  const g = G.newGame({ players: [{ id: 'a', name: 'A' }, { id: 'b', name: 'B' }, { id: 'c', name: 'C' }], settings: { startTokens: 2 } });
+  for (let i = 0; i < 3; i++) G.dealStarter(g, i, { k: 's' + i, y: 1990, a: 'x', t: 'x' });
+  g.phase = 'draw';
+  G.startTurn(g, { k: 'c1', y: 2000, a: 'z', t: 'z' });
+  G.chooseSlot(g, 0);
+  G.lockIn(g);
+  assert.equal(G.startDecide(g, 1000), true);
+  assert.equal(G.startDecide(g, 5000), false); // the clock starts once
+  assert.equal(g.turn.decideBy, 1000 + G.DECIDE_MS);
+  assert.equal(G.timeoutChallenges(g, 5000), false); // not yet
+  // B presses Challenge late: a fresh 10 s to pick, once
+  assert.equal(G.extendDecide(g, 'b', 9000), true);
+  assert.equal(g.turn.decideBy, 9000 + G.DECIDE_MS);
+  assert.equal(G.extendDecide(g, 'b', 15000), false);
+  assert.equal(G.extendDecide(g, 'a', 9000), false); // the active player isn't asked
+  assert.equal(G.timeoutChallenges(g, 11001), false);
+  assert.equal(G.timeoutChallenges(g, 9000 + G.DECIDE_MS), true);
+  assert.deepEqual(G.pendingChallengers(g), []);
+  assert.deepEqual(g.turn.passed.sort(), ['b', 'c']);
+});
+
 test('equal turns: reaching the target lets the rest of the round play', () => {
   const g = game(['A', 'B', 'C'], { target: 2, challenges: false });
   g.players[0].timeline = [{ k: 'a0', y: 1980 }];

@@ -137,8 +137,12 @@ try {
   if ((await hostGame(host)).phase === 'challenge') {
     check('host table player gets the popup', await host.until(`!!document.querySelector('.decide [data-action="chPass"]')`));
     check('phone waits for the answer, no reveal button', await phone.until(`!document.querySelector('[data-action="reveal"]') && document.body.innerText.includes('to decide')`));
+    check('popup shows the 10 s clock', await host.until(`!!document.querySelector('.decide .decide-clock .left')`));
+    check('phone sees the clock too', await phone.until(`!!document.querySelector('.decide-clock .left')`));
     await host.shot('host-challenge-popup.png');
-    await host.click('.decide [data-action="chPass"]');
+    await phone.shot('phone-challenge-clock.png');
+    // nobody answers: after 10 s the table player lets it ride and the song is revealed
+    check('no answer in 10 s = let it ride', await host.until(`(g => g.phase === 'reveal' && g.turn.result && !g.turn.challengers.length)(JSON.parse(localStorage.getItem('nd.game')))`, 14000));
   }
   check('phone reveal reaches the host', await host.until(`JSON.parse(localStorage.getItem('nd.game')).phase === 'reveal'`));
   await phone.until(`!!document.querySelector('[data-action="named"]')`);
