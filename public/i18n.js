@@ -492,6 +492,7 @@ const SV = {
   'Keep going and a wrong card loses all {n} cards from this turn.': 'Fortsätter du och tar fel förlorar du alla {n} kort från den här turen.',
   'Stop: keep the card': 'Stanna: behåll kortet',
   'Stop: keep {n} cards': 'Stanna: behåll {n} kort',
+  'You\'ve reached the target. Stop to keep your cards.': 'Du har nått målet. Stanna för att behålla dina kort.',
   '+1 card, stolen': '+1 kort, snott',
   'The music plays on every phone too.': 'Musiken spelas på alla mobiler också.',
   "End this game? Everyone goes back to the lobby and it can't be resumed.": 'Avsluta spelet? Alla går tillbaka till lobbyn och det går inte att fortsätta.',

@@ -474,6 +474,9 @@ test('push your luck: reaching the target only wins once the player stops', () =
   place(g, pcard(2000), 2);
   assert.equal(g.players[0].timeline.length, 3);
   assert.equal(g.winner, null, 'unbanked cards do not win');
+  assert.ok(G.atTarget(g));
+  assert.ok(!G.canPush(g), 'no keep going once the target is reached');
+  assert.ok(!G.pushLuck(g));
   G.nextTurn(g);
   assert.equal(g.phase, 'over');
   assert.equal(g.winner, 'a');

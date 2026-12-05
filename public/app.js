@@ -1782,6 +1782,11 @@ function renderGame() {
         <div class="inline wrap"><button class="btn big" data-action="next">${risk === 1 ? tr('Stop: keep the card') : tr('Stop: keep {n} cards', { n: risk })}</button>
         <button class="btn big ghost hot" data-action="push">${tr('Keep going')} →</button>
         <button class="btn ghost" data-action="play">${tr(ui.playing ? '❚❚ Pause' : '▶ Keep listening')}</button></div>`;
+    } else if (risk && !game.winner && G.atTarget(game)) {
+      // push your luck: enough cards to win, so no Keep going, just bank them
+      buttons = `<p class="tip">${tr('You\'ve reached the target. Stop to keep your cards.')}</p>
+        <div class="inline wrap"><button class="btn big" data-action="next">${risk === 1 ? tr('Stop: keep the card') : tr('Stop: keep {n} cards', { n: risk })} →</button>
+        <button class="btn ghost" data-action="play">${tr(ui.playing ? '❚❚ Pause' : '▶ Keep listening')}</button></div>`;
     } else {
       buttons = `<div class="inline wrap"><button class="btn big" data-action="next">${next} →</button>
         <button class="btn ghost" data-action="play">${tr(ui.playing ? '❚❚ Pause' : '▶ Keep listening')}</button></div>`;

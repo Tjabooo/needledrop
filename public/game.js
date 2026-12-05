@@ -243,10 +243,17 @@ function runLost(g, p) {
   return lost;
 }
 
-// Right card (not stolen): the player may keep going on the same turn.
+// This turn's cards (banked + at risk) already reach the target: nothing left to push for, the player just stops.
+export function atTarget(g) {
+  const p = activePlayer(g);
+  const side = p && sideOf(g, p);
+  return !!side && side.cards + atRisk(g, p) >= side.target;
+}
+
+// Right card (not stolen): the player may keep going on the same turn, unless they already have enough to win.
 export function canPush(g) {
   const r = g.turn?.result;
-  return pushOn(g) && g.phase === 'reveal' && !!r && r.correct && r.winner === activePlayer(g).id;
+  return pushOn(g) && g.phase === 'reveal' && !!r && r.correct && r.winner === activePlayer(g).id && !atTarget(g);
 }
 
 // Keep going: draw another card on the same turn, everything won so far stays at risk.
