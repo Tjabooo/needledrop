@@ -438,6 +438,16 @@ test('push your luck: reaching the target only wins once the player stops', () =
   assert.equal(g.winner, 'a');
 });
 
+test('push your luck: stopping after a named card ends the turn (no extra turn)', () => {
+  const g = pushGame({ nameBonus: true });
+  place(g, pcard(1970), 0);
+  G.setNamed(g, true);
+  assert.equal(g.players[0].tokens > 0, true, 'naming still pays a token');
+  assert.ok(!G.goesAgain(g));
+  G.nextTurn(g); // stop
+  assert.equal(g.current, 1);
+});
+
 test('push your luck: off by default, nothing at risk', () => {
   const g = pushGame({ pushLuck: false });
   place(g, pcard(1970), 0);

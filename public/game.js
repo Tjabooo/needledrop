@@ -470,9 +470,10 @@ export function finalRoundBy(g) {
 
 // Right spot AND named artist + title (not bought): the same player goes again.
 // In the last round nobody already at the target gets an extra turn.
+// Push your luck: a right card already lets the player keep going, so Stop always ends the turn (naming still pays the token).
 export function goesAgain(g) {
   const t = g.turn;
-  if (allPlay(g)) return false;
+  if (allPlay(g) || pushOn(g)) return false;
   const side = sideOf(g, activePlayer(g));
   if (g.finalRound && side && side.cards >= side.target) return false;
   return !!(g.settings.nameBonus && t && t.result && t.result.correct && !t.result.bought && t.named);
