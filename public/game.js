@@ -236,7 +236,8 @@ function runWon(g, p, card) {
 // A wrong card while pushing: every unbanked card of this turn goes off the timeline. Returns the lost cards.
 function runLost(g, p) {
   if (!pushOn(g) || !g.run || g.run.player !== p.id || !g.run.cards.length) { g.run = null; return []; }
-  const lost = p.timeline.filter((c) => g.run.cards.includes(c.k));
+  // `at` = where it sat, so the reveal can still show it in place until the year is out
+  const lost = p.timeline.map((c, at) => ({ ...c, at })).filter((c) => g.run.cards.includes(c.k));
   p.timeline = p.timeline.filter((c) => !g.run.cards.includes(c.k));
   g.run = null;
   return lost;
@@ -390,8 +391,9 @@ function resolve(g) {
     runWon(g, p, card);
     winner = p.id;
   } else {
-    lost = runLost(g, p);
+    // challengers picked their gap on the timeline as it was, at-risk cards included: judge them on that one
     const c = challengers.find((x) => slotFits(p.timeline, x.slot, card.y));
+    lost = runLost(g, p);
     if (c) {
       const cp = g.players.find((x) => x.id === c.player);
       cp.timeline = insertSorted(cp.timeline, card);

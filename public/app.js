@@ -1411,10 +1411,11 @@ function scoreboard() {
   return teamsBar() + game.players.map((p, i) => {
     const risk = G.atRisk(game, p);
     const n = p.timeline.length - risk;
+    const lostN = r?.lost?.length && p.id === G.activePlayer(game).id ? r.lost.length : 0;
     return `
     <div class="score ${hot(p, i) ? 'active' : ''} ${p.id === me ? 'me' : ''} ${all && game.turn?.out?.includes(p.id) ? 'out' : ''}" style="--pc:${p.color}">
       <span class="sname">${team(p) ? `<i class="tdot" style="--tc:${team(p).color}"></i>` : ''}${esc(p.name)}${p.id === me ? ` <small class="you">${t('you')}</small>` : ''}</span>
-      <span class="snum"><b>${n}</b>${risk ? `<i class="srisk" title="${t('at risk this turn')}">+${risk}</i>` : ''}/${game.settings.target}</span>
+      <span class="snum"><b>${n}</b>${risk ? `<i class="srisk" title="${t('at risk this turn')}">+${risk}</i>` : lostN ? `<i class="srisk out" style="${at(key, 1300)}">+${lostN}</i>` : ''}/${game.settings.target}</span>
       ${coins(p.tokens, game.settings.maxTokens)}
       <span class="bar"><span style="width:${Math.min(100, (n / game.settings.target) * 100)}%"></span></span>
       ${badge(p)}
@@ -1496,8 +1497,8 @@ function recapHtml(compact = false) {
     <span class="rc-what">${what}</span></div>`;
 }
 
-function cardHtml(c, cls = '') {
-  return `<div class="card ${cls.trim()}" style="--cc:${yearColor(c.y)}">
+function cardHtml(c, cls = '', style = '') {
+  return `<div class="card ${cls.trim()}" style="--cc:${yearColor(c.y)}${style ? `;${style}` : ''}">
     <span class="cyear">${c.y}</span>
     <span class="cartist">${esc(c.a)}</span>
     <span class="ctitle">${esc(c.t)}</span>
@@ -1508,9 +1509,21 @@ function cardHtml(c, cls = '') {
 function timelineHtml(p, mode) {
   const t = game.turn;
   const parts = [];
-  const tl = p.timeline;
   const res = t?.result;
   const risk = G.atRisk(game, p) ? new Set(game.run.cards) : null;
+  // Push your luck miss: the lost cards are already off the timeline, but they stay on screen (at risk) until the year
+  // is out, then fall off. Otherwise the timeline gives the verdict away before the card turns over.
+  const lost = mode === 'reveal' && res?.lost?.length && p.id === G.activePlayer(game).id ? res.lost : null;
+  let tl = p.timeline;
+  if (lost) {
+    tl = tl.slice();
+    for (const c of [...lost].sort((a, b) => (a.at ?? 1e9) - (b.at ?? 1e9))) {
+      if (c.at != null && c.at <= tl.length) tl.splice(c.at, 0, c);
+      else tl = G.insertSorted(tl, c);
+    }
+  }
+  const gone = lost ? new Set(lost.map((c) => c.k)) : null;
+  const goneAt = gone ? at(revealKey(), 1300) : '';
   for (let i = 0; i <= tl.length; i++) {
     if (mode === 'place' || mode === 'challenge') {
       const mine = t.slot === i;
@@ -1533,7 +1546,8 @@ function timelineHtml(p, mode) {
     if (i < tl.length) {
       const c = tl[i];
       const isNew = mode === 'reveal' && t?.card?.k === c.k;
-      parts.push(cardHtml(c, `${isNew ? 'new' : ''} ${risk?.has(c.k) ? 'risk' : ''}`));
+      if (gone?.has(c.k)) parts.push(cardHtml(c, 'risk gone', goneAt));
+      else parts.push(cardHtml(c, `${isNew ? 'new' : ''} ${risk?.has(c.k) ? 'risk' : ''}`));
     }
   }
   return `<div class="timeline ${mode === 'place' || mode === 'challenge' ? 'placing' : ''}">${parts.join('')}</div>`;
@@ -1776,11 +1790,20 @@ function renderGame() {
     ${hostBanner()}${spectator}${ask}
     <main class="stage">${stage}</main>
     <section class="tl-wrap" style="--pc:${p.color}">
-      <div class="tl-head">${guest && me === p.id ? tr('Your timeline') : tr('{who} timeline', { who: `<b>${esc(poss(p.name))}</b>` })} <span class="meta">${p.timeline.length === 1 ? tr('1 card') : tr('{n} cards', { n: p.timeline.length })}${tlMode === 'challenge' && ui.challenger ? ` · ${tr('{name} is picking a gap', { name: esc(game.players.find((x) => x.id === ui.challenger).name) })}` : ''}</span></div>
+      <div class="tl-head">${guest && me === p.id ? tr('Your timeline') : tr('{who} timeline', { who: `<b>${esc(poss(p.name))}</b>` })} <span class="meta">${cardCount(p, tlMode)}${tlMode === 'challenge' && ui.challenger ? ` · ${tr('{name} is picking a gap', { name: esc(game.players.find((x) => x.id === ui.challenger).name) })}` : ''}</span></div>
       ${timelineHtml(p, tlMode)}
     </section>
     ${stealTl}${myTl}
   </div>`;
+}
+
+// "5 cards" over the timeline. After a push-your-luck miss the old count stays up until the year is out.
+function cardCount(p, mode) {
+  const n = (k) => (k === 1 ? tr('1 card') : tr('{n} cards', { n: k }));
+  const lost = mode === 'reveal' && game.turn?.result?.lost?.length && p.id === G.activePlayer(game).id ? game.turn.result.lost.length : 0;
+  if (!lost) return n(p.timeline.length);
+  const d = at(revealKey(), 1300);
+  return `<span class="swap"><span class="was" style="${d}">${n(p.timeline.length + lost)}</span><span class="now" style="${d}">${n(p.timeline.length)}</span></span>`;
 }
 
 // Year auction and Intro sprint: one song for everyone, no turns of their own.

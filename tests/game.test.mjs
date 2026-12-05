@@ -426,6 +426,25 @@ test('push your luck: a wrong card loses every card of the turn, earlier cards s
   assert.equal(g.current, 1);
 });
 
+test('push your luck: a miss is judged on the timeline as it was (challenger gaps, lost card spots)', () => {
+  const g = pushGame({ challenges: true });
+  g.players[1].tokens = 2;
+  place(g, pcard(1970), 0);
+  G.reveal(g);
+  G.pushLuck(g);
+  place(g, pcard(2000), 2);
+  G.reveal(g);
+  G.pushLuck(g);
+  place(g, pcard(1985), 0); // wrong: timeline on screen is 1970 1980 2000
+  assert.ok(G.addChallenge(g, 'b', 2)); // between 1980 and 2000: right
+  G.reveal(g);
+  assert.equal(g.turn.result.correct, false);
+  assert.equal(g.turn.result.winner, 'b', 'the challenger had the right gap');
+  assert.deepEqual(g.turn.result.lost.map((c) => [c.y, c.at]), [[1970, 0], [2000, 2]]);
+  assert.deepEqual(g.players[0].timeline.map((c) => c.y), [1980]);
+  assert.deepEqual(g.players[1].timeline.map((c) => c.y), [1985, 1990]);
+});
+
 test('push your luck: reaching the target only wins once the player stops', () => {
   const g = pushGame({ target: 3, equalTurns: false });
   place(g, pcard(1970), 0);

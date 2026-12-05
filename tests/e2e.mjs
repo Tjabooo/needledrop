@@ -243,6 +243,16 @@ try {
   await shot('push.png');
   await click('[data-action="push"]');
   check('keep going: same player, next card, one card at risk', await until(`(g => g.phase === 'listen' && g.run && g.run.cards.length === 1)(JSON.parse(localStorage.getItem('nd.game'))) && !!document.querySelector('.card.risk')`));
+  // A miss: the card at risk stays on screen until the year is out, then falls off.
+  sl = await slots();
+  await click(`.gap[data-slot="${sl.wrong}"]`);
+  await click('[data-action="lock"]');
+  await click('[data-action="reveal"]');
+  const early = await ev(`(() => { const c = document.querySelector('.tl-wrap .card.gone'); return !!c && getComputedStyle(c).visibility !== 'hidden' && getComputedStyle(c).opacity > 0.9; })()`);
+  check('push miss: lost card still shown while the card turns over', early);
+  await sleep(2300);
+  check('push miss: lost card gone after the reveal', await ev(`(() => { const c = document.querySelector('.tl-wrap .card.gone'); return !!c && getComputedStyle(c).visibility === 'hidden'; })()`));
+  await shot('push-miss.png');
   await click('[data-action="endGame"]');
   check('end game clears it', await until(`!!document.querySelector('.setup') && localStorage.getItem('nd.game') === 'null' && !document.querySelector('[data-action="resume"]')`));
 

@@ -541,6 +541,19 @@ button.buzz:active:not(:disabled) { transform: scale(.96); }
 @keyframes badge { from { opacity: 0; transform: translateY(8px) scale(.6); } 12% { opacity: 1; transform: none; } 80% { opacity: 1; } to { opacity: 0; } }
 .srisk { font-style: normal; color: var(--gold); font-size: 13px; margin-left: 2px; }
 .card.risk { outline: 2px dashed var(--gold); outline-offset: 3px; }
+/* push your luck miss: the at-risk cards fall off once the year is out (delay set inline) */
+.card.gone { animation: card-gone .75s cubic-bezier(.5,0,.75,0) both; }
+@keyframes card-gone {
+  30% { transform: translateY(-6px) rotate(-3deg); opacity: 1; outline-color: var(--bad); }
+  80% { width: 138px; padding-left: 12px; padding-right: 12px; }
+  to { transform: translateY(46px) rotate(9deg) scale(.7); opacity: 0; outline-color: var(--bad); width: 0; padding-left: 0; padding-right: 0; visibility: hidden; }
+}
+.srisk.out { animation: fade-out .3s ease-in both; }
+@keyframes fade-out { to { opacity: 0; } }
+.swap { display: inline-grid; }
+.swap > span { grid-area: 1 / 1; }
+.swap .was { animation: fade-out .25s ease-in both; }
+.swap .now { animation: rise .35s ease-out both; }
 .card.risk::after { content: "?"; position: absolute; right: 8px; bottom: 6px; font: 700 13px/1 var(--sans); color: #9a7a2a; }
 .tip { color: var(--sub); font-size: 13.5px; }
 .tip.risk { color: var(--gold); margin: -10px 0 16px; }
