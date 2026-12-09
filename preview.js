@@ -21,6 +21,13 @@ const lookups = new Map(); // ip → [timestamps]
 const pending = new Map(); // id → promise (two hosts asking for the same song at once)
 let bytes = 0;
 
+// Forget old failed lookups and addresses that stopped asking, so neither map grows for as long as the server runs.
+setInterval(() => {
+  const now = Date.now();
+  for (const [id, at] of misses) if (now - at > 6 * 3600e3) misses.delete(id);
+  for (const [ip, list] of lookups) if (!list.some((x) => now - x < 3600e3)) lookups.delete(ip);
+}, 10 * 60e3).unref();
+
 const idOf = (a, t) => createHash('sha256').update(`${a}\u0000${t}`.toLowerCase()).digest('base64url').slice(0, 16);
 const clean = (s) => String(s ?? '').replace(/[\u0000-\u001f]/g, '').trim().slice(0, 200);
 const q = (s) => String(s).replace(/\s*[[(][^\])]*[\])]/g, ' ').replace(/"/g, ' ').trim();

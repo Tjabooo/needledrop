@@ -180,3 +180,28 @@ test('sound records survive any split', async () => {
     assert.deepEqual(got, packets);
   }
 });
+
+test('a malformed URL gets a 400 and the server stays up', async () => {
+  const http = await import('node:http');
+  // fetch() cleans URLs up before sending; a raw request sends the path as it is.
+  const raw = (p) => new Promise((resolve, reject) => {
+    http.get({ host: '127.0.0.1', port: PORT, path: p }, (r) => { r.resume(); resolve(r.statusCode); }).on('error', reject);
+  });
+  for (const p of ['/%', '//', '/%E0%A4%A']) {
+    assert.equal(await raw(p), 400, p);
+    assert.equal((await fetch(base + '/api/health')).status, 200, `alive after ${p}`);
+  }
+});
+
+test('restoring rooms that are gone counts against the room limit', async () => {
+  const from = { 'Content-Type': 'application/json', 'CF-Connecting-IP': '203.0.113.9' };
+  const codes = 'BCDFGHJKLMNPQRSTVWXZ';
+  const restore = (i) => fetch(base + '/api/rooms', {
+    method: 'POST', headers: from,
+    body: JSON.stringify({ restore: { code: `ZZ${codes[Math.floor(i / 20)]}${codes[i % 20]}`, hostKey: 'e'.repeat(32) } }),
+  });
+  for (let i = 0; i < 30; i++) assert.equal((await restore(i)).status, 200);
+  assert.equal((await restore(30)).status, 429);
+  assert.equal((await restore(0)).status, 200); // a room that still exists is not a new one
+  for (let i = 0; i < 30; i++) await post(`/api/rooms/ZZ${codes[Math.floor(i / 20)]}${codes[i % 20]}/close`, { key: 'e'.repeat(32) });
+});

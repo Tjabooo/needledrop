@@ -43,7 +43,7 @@ function send(res, status, body, type, extra = {}) {
   res.end(body);
 }
 
-const server = createServer(async (req, res) => {
+async function handle(req, res) {
   const url = new URL(req.url, 'http://x');
   if (url.pathname.startsWith('/api/rooms')) { await handleRooms(req, res, url); return; }
   if (url.pathname === '/api/preview' || url.pathname.startsWith('/api/preview/')) { await handlePreview(req, res, url); return; }
@@ -81,6 +81,15 @@ const server = createServer(async (req, res) => {
     }
     send(res, 404, 'Not found', 'text/plain');
   }
+}
+
+// A malformed URL ("//", a broken %-escape) throws in handle(); answer 400 instead of letting the rejection
+// take the process (and every room in memory) down.
+const server = createServer((req, res) => {
+  handle(req, res).catch(() => {
+    if (res.headersSent) res.destroy();
+    else send(res, 400, 'Bad request', 'text/plain');
+  });
 });
 
 server.listen(PORT, HOST, () => console.log(`needledrop on http://${HOST}:${PORT} (Spotify client id ${CLIENT_ID ? 'set' : 'not set: players paste their own'})`));

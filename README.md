@@ -91,6 +91,10 @@ npm start              # http://127.0.0.1:8150
 
 Put it behind any HTTPS reverse proxy or tunnel for use on other devices: Spotify only accepts `https://` redirect URIs (plus `http://127.0.0.1`).
 
+### Linux (systemd user unit)
+
+Run it from a user unit (`WorkingDirectory=` the clone, `ExecStart=/usr/bin/node server.js`, `Restart=always`), then each run of `scripts/linux/deploy.sh` pulls, runs the tests, restarts the unit and checks `/api/health`. The unit name defaults to `app@needledrop`; set `NEEDLEDROP_UNIT` for another.
+
 ### Windows boot task
 
 `scripts/windows/deploy.ps1 -SetupTask` registers a scheduled task that starts the server at boot, then each run of `deploy.ps1` pulls, runs the tests, restarts it and checks `/api/health`.

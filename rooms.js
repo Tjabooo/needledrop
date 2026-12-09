@@ -23,6 +23,7 @@ const IDLE_MS = 12 * 3600e3;
 const HEARTBEAT_MS = 20e3;
 const MAX_BODY = 512 * 1024;
 const MAX_LISTENER_LAG = 512 * 1024; // bytes waiting for one slow listener before sound is skipped for it
+const MAX_STREAM_LAG = 4 * 1024 * 1024; // bytes waiting for one event stream that stopped reading before it is dropped
 const CREATES_PER_HOUR = 30;
 
 const rooms = new Map();
@@ -52,7 +53,15 @@ function makeRoom(code, hostKey) {
 }
 
 function frame(obj) { return `data: ${JSON.stringify(obj)}\n\n`; }
-function writeAll(streams, data) { for (const res of streams) res.write(data); }
+// Never write to a response that already ended (a kicked phone whose connection is still draining): Node
+// reports that as an 'error' event, which nobody handles. A stream that stopped reading is dropped instead of
+// buffered without limit; its EventSource reconnects and gets the latest state.
+function push(res, data) {
+  if (res.writableEnded || res.destroyed) return;
+  if (res.writableLength > MAX_STREAM_LAG) { res.destroy(); return; }
+  res.write(data);
+}
+function writeAll(streams, data) { for (const res of streams) push(res, data); }
 const online = (room) => [...room.memberStreams].filter(([, s]) => s.size).map(([pid]) => pid);
 const memberList = (room) => [...room.members.values()].map(({ pid, name, born, key }) => ({ pid, name, born, key }));
 
@@ -85,7 +94,7 @@ function soundOut(req, res, room, member, url) {
   room.sound.add(l);
   res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store, no-transform', 'X-Accel-Buffering': 'no', 'X-Content-Type-Options': 'nosniff' });
   res.flushHeaders();
-  const beat = setInterval(() => res.write(Buffer.from([0, 0])), HEARTBEAT_MS); // an empty record
+  const beat = setInterval(() => push(res, Buffer.from([0, 0])), HEARTBEAT_MS); // an empty record
   res.on('close', () => { clearInterval(beat); room.sound.delete(l); });
 }
 
@@ -97,7 +106,7 @@ function dropMemberStreams(room, pid, obj) {
   dropSound(room, pid);
   const s = room.memberStreams.get(pid);
   if (!s) return;
-  for (const res of s) { res.write(frame(obj)); res.end(); }
+  for (const res of s) { push(res, frame(obj)); res.end(); }
   room.memberStreams.delete(pid);
 }
 
@@ -162,7 +171,7 @@ function stream(req, res, room, who) {
     if (room.state) res.write(`data: {"type":"state","now":${Date.now()},"state":${room.state}}\n\n`);
     if (!wasOnline) toHost(room, { type: 'presence', online: online(room) });
   }
-  const beat = setInterval(() => res.write(': ping\n\n'), HEARTBEAT_MS);
+  const beat = setInterval(() => push(res, ': ping\n\n'), HEARTBEAT_MS);
   req.on('close', () => {
     clearInterval(beat);
     set.delete(res);
@@ -171,6 +180,17 @@ function stream(req, res, room, who) {
     if (who === 'host') { if (!set.size) toMembers(room, frame({ type: 'host', online: false })); }
     else if (!set.size) { room.memberStreams.delete(who.pid); toHost(room, { type: 'presence', online: online(room) }); }
   });
+}
+
+// Counts one new room for the caller's address. Returns {status, error} when the room may not be made.
+function roomLimit(req) {
+  const ip = String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '');
+  const list = (creates.get(ip) || []).filter((t) => Date.now() - t < 3600e3);
+  if (list.length >= CREATES_PER_HOUR) return { status: 429, error: 'Too many rooms from here; try again later.' };
+  if (rooms.size >= MAX_ROOMS) return { status: 503, error: 'The server is full right now; try again later.' };
+  list.push(Date.now());
+  creates.set(ip, list);
+  return null;
 }
 
 // Returns true when the request was a room request (handled), false otherwise.
@@ -185,6 +205,8 @@ export async function handleRooms(req, res, url) {
       if (r && isCode(r.code) && typeof r.hostKey === 'string' && /^[0-9a-f]{32}$/.test(r.hostKey)) {
         const have = rooms.get(r.code);
         if (have && !sameKey(have.hostKey, r.hostKey)) return json(res, 409, { error: 'code taken' }), true;
+        // A restore that has to make the room counts like a new room: same per-address and server-wide limits.
+        if (!have) { const full = roomLimit(req); if (full) return json(res, full.status, { error: full.error }), true; }
         const room = have || makeRoom(r.code, r.hostKey);
         for (const m of (Array.isArray(r.members) ? r.members : []).slice(0, MAX_MEMBERS)) {
           if (typeof m?.pid === 'string' && /^[0-9a-f]{10}$/.test(m.pid) && /^[0-9a-f]{32}$/.test(m.key || '') && !room.members.has(m.pid)) {
@@ -193,14 +215,10 @@ export async function handleRooms(req, res, url) {
         }
         return json(res, 200, { code: room.code, hostKey: room.hostKey, restored: true }), true;
       }
-      const ip = String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || '');
-      const list = creates.get(ip) || [];
-      if (list.filter((t) => Date.now() - t < 3600e3).length >= CREATES_PER_HOUR) return json(res, 429, { error: 'Too many rooms from here; try again later.' }), true;
-      if (rooms.size >= MAX_ROOMS) return json(res, 503, { error: 'The server is full right now; try again later.' }), true;
+      const full = roomLimit(req);
+      if (full) return json(res, full.status, { error: full.error }), true;
       const code = newCode();
       if (!code) return json(res, 503, { error: 'no free code' }), true;
-      list.push(Date.now());
-      creates.set(ip, list);
       const room = makeRoom(code, newKey());
       return json(res, 200, { code, hostKey: room.hostKey }), true;
     }

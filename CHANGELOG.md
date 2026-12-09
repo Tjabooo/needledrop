@@ -4,6 +4,10 @@ All notable changes to this project are listed here ([Keep a Changelog](https://
 
 ## [Unreleased]
 
+- Fixed: a request with a malformed URL (`//`, a broken `%` escape) stopped the server and dropped every room; it gets a 400 now.
+- Fixed: restoring a room after a restart skipped the room limits (anyone could fill the server with rooms); a restore that makes a room counts like a new one.
+- Fixed: an event stream that stopped reading is dropped instead of buffered without limit, and nothing is written to a stream that already ended.
+- `scripts/linux/deploy.sh` for hosts that run it as a systemd user unit.
 - Share the sound: the host can share the tab's sound with the room, so everyone hears full songs. Needs Chrome or Edge on the host; listeners need nothing.
 - Clips on every screen: 30-second previews (Deezer, iTunes fallback) play on every phone and computer in a room at once, synced to the server clock. No Spotify needed. Each screen has its own sound switch.
 - Push your luck (optional rule): after a right card, stop and keep this turn's cards, or keep drawing and risk them all.
